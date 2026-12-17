@@ -662,4 +662,141 @@ lint_reminder = false
 			t.Fatalf("expected VERIFY in Stop reason, got %q", reason)
 		}
 	})
+
+	t.Run("P1/P2 regressions: symlink glob, multiline @invariant signature, md @invariant, docstrings/multiline strings, inline-test precision, hint-only override, lint reminder", func(t *testing.T) {
+		// P1 #1: local_only_paths glob with symlinked parent dir resolves symlinks.
+		mock.reset("verify")
+		repoSym := initTempGitRepo(t, true)
+		linkParent := filepath.Join(t.TempDir(), "work-link")
+		if err := os.Symlink(filepath.Dir(repoSym), linkParent); err != nil {
+			t.Fatalf("symlink failed: %v", err)
+		}
+		writeConfig(t, "local_only_paths = [\""+filepath.ToSlash(filepath.Join(linkParent, "*"))+"\"]\n")
+		var outS, errS bytes.Buffer
+		if rc := Run([]string{"--repo", repoSym, "--endpoint", mock.server.URL, "--strict-api", "--json"}, &outS, &errS); rc != 0 || mock.count() != 0 {
+			t.Fatalf("symlinked glob local_only_paths must skip API: rc=%d calls=%d out=%q err=%q", rc, mock.count(), outS.String(), errS.String())
+		}
+
+		// P1 #2: @invariant multi-line function signature (>5 lines) with struct{} inside parens.
+		mock.reset("pass")
+		isolateConfig(t)
+		repoSig := initTempGitRepo(t, false)
+		sigGo := strings.Join([]string{
+			"package sample",
+			"",
+			"// @invariant(real-world): Keep custom retry loop for flaky gateway.",
+			"func callGateway(",
+			"    host string,",
+			"    port int,",
+			"    opt struct{},",
+			"    retries int,",
+			"    backoff int,",
+			"    strict bool,",
+			") int {",
+			"    x := 1",
+			"    y := 2",
+			"    return x + y",
+			"}",
+			"",
+		}, "\n")
+		sigPath := filepath.Join(repoSig, "src", "gateway.go")
+		_ = os.WriteFile(sigPath, []byte(sigGo), 0o644)
+		mustGitCmd(t, repoSig, "add", ".")
+		mustGitCmd(t, repoSig, "commit", "-q", "-m", "add multiline invariant signature")
+
+		_ = os.WriteFile(sigPath, []byte(strings.Replace(sigGo, "y := 2", "y := 42", 1)), 0o644)
+		var outSig, errSig bytes.Buffer
+		if rc := Run([]string{"--repo", repoSig, "--endpoint", mock.server.URL}, &outSig, &errSig); rc != 2 || !strings.Contains(errSig.String(), "src/gateway.go:13 [invariant_protection]") {
+			t.Fatalf("expected @invariant protection inside multiline signature body, got rc=%d err=%q", rc, errSig.String())
+		}
+
+		// P1 #3: Markdown headings/bullets mentioning @invariant must NOT trigger invariant_protection.
+		mock.reset("pass")
+		isolateConfig(t)
+		repoMD := initTempGitRepo(t, false)
+		mdPath := filepath.Join(repoMD, "NOTES.md")
+		_ = os.WriteFile(mdPath, []byte("### @invariant rules\n* @invariant note\nBody line 1\n"), 0o644)
+		mustGitCmd(t, repoMD, "add", ".")
+		mustGitCmd(t, repoMD, "commit", "-q", "-m", "add markdown doc")
+		_ = os.WriteFile(mdPath, []byte("### @invariant rules\n* @invariant updated\nBody line 2\n"), 0o644)
+		var outMD, errMD bytes.Buffer
+		if rc := Run([]string{"--repo", repoMD, "--endpoint", mock.server.URL}, &outMD, &errMD); rc != 0 {
+			t.Fatalf("markdown @invariant edit must not block: rc=%d err=%q", rc, errMD.String())
+		}
+
+		// Prose comments merely mentioning @invariant mid-sentence must NOT trigger.
+		proseGo := "package sample\n// Helper scans files for @invariant markers.\nfunc scan() int { return 1 }\n"
+		prosePath := filepath.Join(repoMD, "src", "prose.go")
+		_ = os.WriteFile(prosePath, []byte(proseGo), 0o644)
+		mustGitCmd(t, repoMD, "add", ".")
+		mustGitCmd(t, repoMD, "commit", "-q", "-m", "add prose comment")
+		_ = os.WriteFile(prosePath, []byte(strings.Replace(proseGo, "return 1", "return 2", 1)), 0o644)
+		var outProse, errProse bytes.Buffer
+		if rc := Run([]string{"--repo", repoMD, "--endpoint", mock.server.URL}, &outProse, &errProse); rc != 0 {
+			t.Fatalf("prose comment mentioning @invariant mid-sentence must not block: rc=%d err=%q", rc, errProse.String())
+		}
+
+		// P1 #4: Python single-line & multiline docstrings caught; multiline UI strings in Python & Go exempt.
+		mock.reset("pass")
+		isolateConfig(t)
+		repoStr := initTempGitRepo(t, false)
+		_ = os.WriteFile(filepath.Join(repoStr, "src", "doc_bad.py"), []byte("def f():\n    \"\"\"\u4e2d\u6587\u8bf4\u660e\"\"\"\n    return 1\n"), 0o644)
+		var outPyDoc, errPyDoc bytes.Buffer
+		if rc := Run([]string{"--repo", repoStr, "--endpoint", mock.server.URL}, &outPyDoc, &errPyDoc); rc != 2 || !strings.Contains(errPyDoc.String(), "src/doc_bad.py:2 [non_english_code_or_comments]") {
+			t.Fatalf("expected Python single-line non-English docstring block, got rc=%d err=%q", rc, errPyDoc.String())
+		}
+		_ = os.Remove(filepath.Join(repoStr, "src", "doc_bad.py"))
+
+		_ = os.WriteFile(filepath.Join(repoStr, "src", "ui_ok.py"), []byte("MSG = \"\"\"\n\u4e2d\u6587\u754c\u9762\u6587\u6848\n\"\"\"\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(repoStr, "src", "ui_ok.go"), []byte("package ui\nvar msg = `\n\u4e2d\u6587\u6587\u6848\n`\n"), 0o644)
+		var outUI, errUI bytes.Buffer
+		if rc := Run([]string{"--repo", repoStr, "--endpoint", mock.server.URL}, &outUI, &errUI); rc != 0 {
+			t.Fatalf("multiline UI string literals must not trigger non_english_code_or_comments: rc=%d err=%q", rc, errUI.String())
+		}
+
+		// P2 #1: Overriding only `hint` on built-in cloud rule keeps with_docs scope (no API call in no_docs).
+		mock.reset("pass")
+		repoHint := initTempGitRepo(t, false)
+		writeConfig(t, "[rules.doc_drift_needs_update]\nhint = \"Custom doc reminder\"\n")
+		var outH, errH bytes.Buffer
+		if rc := Run([]string{"--repo", repoHint, "--endpoint", mock.server.URL}, &outH, &errH); rc != 0 || mock.count() != 0 {
+			t.Fatalf("hint-only override on built-in doc rule must not trigger cloud API in no_docs: rc=%d calls=%d err=%q", rc, mock.count(), errH.String())
+		}
+
+		// P2 #2 & #3: Production def test_connection allowed; indented JS describe caught; block-comment #[cfg(test)] ignored.
+		isolateConfig(t)
+		mock.reset("pass")
+		repoT := initTempGitRepo(t, false)
+		_ = os.WriteFile(filepath.Join(repoT, "src", "health.py"), []byte("def test_connection(host: str) -> bool:\n    return bool(host)\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(repoT, "src", "commented.rs"), []byte("/*\n#[cfg(test)]\nmod tests {}\n*/\npub fn ok() -> i32 { 1 }\n"), 0o644)
+		var outOKT, errOKT bytes.Buffer
+		if rc := Run([]string{"--repo", repoT, "--endpoint", mock.server.URL}, &outOKT, &errOKT); rc != 0 {
+			t.Fatalf("expected production test_connection and block-comment example to pass: rc=%d err=%q", rc, errOKT.String())
+		}
+		_ = os.WriteFile(filepath.Join(repoT, "src", "app.ts"), []byte("if (flag) {\n  describe(\"inline\", () => {});\n}\n"), 0o644)
+		var outJS, errJS bytes.Buffer
+		if rc := Run([]string{"--repo", repoT, "--endpoint", mock.server.URL}, &outJS, &errJS); rc != 2 || !strings.Contains(errJS.String(), "src/app.ts:2 [inline_unit_tests]") {
+			t.Fatalf("expected indented JS describe() to trigger inline_unit_tests, got rc=%d err=%q", rc, errJS.String())
+		}
+
+		// P2 #4: Non-JSON dismissed and anti-loop bypass paths still print lint reminder.
+		isolateConfig(t)
+		mock.reset("verify")
+		repoLR := initTempGitRepo(t, true)
+		var oD1, eD1 bytes.Buffer
+		_ = Run([]string{"--repo", repoLR, "--dismiss", "current", "--reason", "verified"}, &oD1, &eD1)
+		var oD2, eD2 bytes.Buffer
+		if rc := Run([]string{"--repo", repoLR, "--endpoint", mock.server.URL}, &oD2, &eD2); rc != 0 || !strings.Contains(oD2.String(), "[dgate] lint reminder:") {
+			t.Fatalf("expected lint reminder on non-JSON dismissed path: rc=%d out=%q err=%q", rc, oD2.String(), eD2.String())
+		}
+
+		mock.reset("verify")
+		repoAL := initTempGitRepo(t, true)
+		var oA1, eA1 bytes.Buffer
+		_ = Run([]string{"--repo", repoAL, "--endpoint", mock.server.URL, "--max-retries", "1"}, &oA1, &eA1)
+		var oA2, eA2 bytes.Buffer
+		if rc := Run([]string{"--repo", repoAL, "--endpoint", mock.server.URL, "--max-retries", "1"}, &oA2, &eA2); rc != 0 || !strings.Contains(oA2.String(), "[dgate] lint reminder:") {
+			t.Fatalf("expected lint reminder on non-JSON anti-loop bypass path: rc=%d out=%q err=%q", rc, oA2.String(), eA2.String())
+		}
+	})
 }

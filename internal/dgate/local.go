@@ -69,11 +69,12 @@ var testDirSegments = map[string]bool{
 }
 
 var (
-	hunkHeaderRe     = regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`)
-	rustInlineTestRe = regexp.MustCompile(`^\s*(?:#\[\s*cfg\s*\(\s*test\s*\)\s*\]|(?:pub\s+)?mod\s+tests?\b)`)
-	goInlineTestRe   = regexp.MustCompile(`^\s*func\s+Test[A-Z0-9_][A-Za-z0-9_]*\s*\([^)]*\*testing\.T\b`)
-	pyInlineTestRe   = regexp.MustCompile(`^\s*(?:class\s+Test[A-Za-z0-9_]*\s*\([^)]*unittest\.TestCase|def\s+test_[A-Za-z0-9_]*\s*\(|.*unittest\.main\s*\()`)
-	jsInlineTestRe   = regexp.MustCompile(`(?:import\.meta\.vitest|^(?:describe|test|it)\s*\()`)
+	hunkHeaderRe         = regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`)
+	invariantDirectiveRe = regexp.MustCompile(`(?i)^\s*@invariant(?:\([^)]*\))?(?:\s*[:\-]|\s|$)`)
+	rustInlineTestRe     = regexp.MustCompile(`^\s*(?:#\[\s*cfg\s*\(\s*test\s*\)\s*\]|(?:pub\s+)?mod\s+tests?\b)`)
+	goInlineTestRe       = regexp.MustCompile(`^\s*func\s+Test[A-Z0-9_][A-Za-z0-9_]*\s*\([^)]*\*testing\.T\b`)
+	pyInlineTestRe       = regexp.MustCompile(`^\s*(?:class\s+Test[A-Za-z0-9_]*\s*\([^)]*unittest\.TestCase|@pytest\.mark\.|def\s+test_[A-Za-z0-9_]*\s*\(\s*(?:self\b|tmp_path\b|monkeypatch\b|capsys\b|capfd\b)|.*unittest\.main\s*\()`)
+	jsInlineTestRe       = regexp.MustCompile(`(?:import\.meta\.vitest|(?:^|[{;])\s*(?:describe|test|it)\s*\(\s*['"\x60])`)
 )
 
 type diffLine struct {
@@ -307,22 +308,73 @@ func hasNonASCIILetter(s string) bool {
 	return false
 }
 
+// lineScanState carries multi-line comment and string-literal state across
+// consecutive lines in a hunk or file.
+type lineScanState struct {
+	inBlockComment    bool
+	inRawBacktick     bool
+	inTripleQuote     string // `"""` or `'''` when inside a Python triple-quoted literal
+	tripleIsDocstring bool
+}
+
+func isPythonDocstringPrefix(before string) bool {
+	t := strings.TrimSpace(before)
+	switch strings.ToLower(t) {
+	case "", "r", "u", "ru", "ur":
+		return true
+	default:
+		return false
+	}
+}
+
 // splitCodeAndComment separates a single source line into code (with quoted
 // string literals stripped so localized UI copy does not false-positive) and
-// comment text. It maintains simple block-comment state across adjacent lines.
-func splitCodeAndComment(line, ext string, inBlockComment *bool) (string, string) {
+// comment text (including Python triple-quoted docstrings). Multi-line block
+// comments, Go/JS backtick strings, and Python triple-quoted strings are
+// tracked via state.
+func splitCodeAndComment(line, ext string, state *lineScanState) (string, string) {
 	useHash := hashCommentExtensions[ext]
 	useDash := dashCommentExtensions[ext]
 	useSlash := !useHash && ext != ".lua"
 	isRust := ext == ".rs"
+	isPython := ext == ".py"
 
 	var codeBuf strings.Builder
 	var commentBuf strings.Builder
 
-	if *inBlockComment {
+	// Continue an open Python triple-quoted literal from an earlier line.
+	if state.inTripleQuote != "" {
+		delim := state.inTripleQuote
+		if end := strings.Index(line, delim); end >= 0 {
+			if state.tripleIsDocstring {
+				commentBuf.WriteString(line[:end])
+			}
+			state.inTripleQuote = ""
+			state.tripleIsDocstring = false
+			line = line[end+3:]
+		} else {
+			if state.tripleIsDocstring {
+				commentBuf.WriteString(line)
+			}
+			return "", commentBuf.String()
+		}
+	}
+
+	// Continue an open multi-line backtick string literal (Go/JS/TS).
+	if state.inRawBacktick {
+		if end := strings.IndexByte(line, '`'); end >= 0 {
+			state.inRawBacktick = false
+			line = line[end+1:]
+		} else {
+			return "", ""
+		}
+	}
+
+	// Continue an open C-style block comment.
+	if state.inBlockComment {
 		if end := strings.Index(line, "*/"); end >= 0 {
 			commentBuf.WriteString(line[:end])
-			*inBlockComment = false
+			state.inBlockComment = false
 			line = line[end+2:]
 		} else {
 			commentBuf.WriteString(line)
@@ -356,6 +408,31 @@ func splitCodeAndComment(line, ext string, inBlockComment *bool) (string, string
 			continue
 		}
 
+		// Python triple-quoted strings (""" or '''): standalone statements are
+		// treated as docstrings (commentBuf) while value expressions are
+		// stripped as string literals.
+		if isPython && i+2 < len(line) && ((ch == '"' && line[i+1] == '"' && line[i+2] == '"') || (ch == '\'' && line[i+1] == '\'' && line[i+2] == '\'')) {
+			delim := line[i : i+3]
+			isDoc := isPythonDocstringPrefix(line[:i])
+			rest := line[i+3:]
+			if end := strings.Index(rest, delim); end >= 0 {
+				if isDoc {
+					commentBuf.WriteString(rest[:end])
+					commentBuf.WriteByte(' ')
+				} else {
+					codeBuf.WriteByte(' ')
+				}
+				i = i + 3 + end + 2
+				continue
+			}
+			if isDoc {
+				commentBuf.WriteString(rest)
+			}
+			state.inTripleQuote = delim
+			state.tripleIsDocstring = isDoc
+			break
+		}
+
 		// Start of comment outside quotes.
 		if useSlash && ch == '/' && i+1 < len(line) && line[i+1] == '/' {
 			commentBuf.WriteString(line[i+2:])
@@ -370,7 +447,7 @@ func splitCodeAndComment(line, ext string, inBlockComment *bool) (string, string
 				continue
 			}
 			commentBuf.WriteString(rest)
-			*inBlockComment = true
+			state.inBlockComment = true
 			break
 		}
 		if useHash && ch == '#' {
@@ -382,31 +459,44 @@ func splitCodeAndComment(line, ext string, inBlockComment *bool) (string, string
 			break
 		}
 
-		// Start of string or char literal.
-		if ch == '"' || ch == '`' {
+		// Backtick raw string literal (may span multiple lines in Go/JS/TS).
+		if ch == '`' {
+			rest := line[i+1:]
+			if end := strings.IndexByte(rest, '`'); end >= 0 {
+				codeBuf.WriteString("``")
+				i = i + 1 + end
+				continue
+			}
+			codeBuf.WriteString("``")
+			state.inRawBacktick = true
+			break
+		}
+
+		// Double-quoted string literal.
+		if ch == '"' {
 			inQuote = ch
-			codeBuf.WriteByte(' ')
+			codeBuf.WriteString(`""`)
 			continue
 		}
+
+		// Single-quoted string or char literal.
 		if ch == '\'' {
-			// In Rust, lifetimes like `'a` or `'static` are not string literals.
 			if isRust {
-				// Only treat `'x'` or `'\n'` as a char literal.
 				if i+2 < len(line) && line[i+2] == '\'' && line[i+1] != '\\' {
 					i += 2
-					codeBuf.WriteByte(' ')
+					codeBuf.WriteString("''")
 					continue
 				}
 				if i+3 < len(line) && line[i+1] == '\\' && line[i+3] == '\'' {
 					i += 3
-					codeBuf.WriteByte(' ')
+					codeBuf.WriteString("''")
 					continue
 				}
 				codeBuf.WriteByte(ch)
 				continue
 			}
 			inQuote = ch
-			codeBuf.WriteByte(' ')
+			codeBuf.WriteString("''")
 			continue
 		}
 
@@ -427,19 +517,24 @@ func isCommentLine(line, ext string) bool {
 	if dashCommentExtensions[ext] {
 		return strings.HasPrefix(t, "--") || strings.HasPrefix(t, "/*") || strings.HasPrefix(t, "*")
 	}
-	return strings.HasPrefix(t, "//") || strings.HasPrefix(t, "/*") || strings.HasPrefix(t, "*") || strings.HasPrefix(t, "#")
+	return strings.HasPrefix(t, "//") || strings.HasPrefix(t, "/*") || strings.HasPrefix(t, "*")
 }
 
 func lineHasInvariantComment(line, ext string) bool {
+	if docExtensions[ext] {
+		return false
+	}
 	if !strings.Contains(strings.ToLower(line), "@invariant") {
 		return false
 	}
-	inBlock := false
-	_, comment := splitCodeAndComment(line, ext, &inBlock)
-	if strings.Contains(strings.ToLower(comment), "@invariant") {
-		return true
+	var st lineScanState
+	_, comment := splitCodeAndComment(line, ext, &st)
+	// Strip leading `*` from C-style docblock continuation lines (`* @invariant: ...`).
+	trimmed := strings.TrimSpace(comment)
+	if strings.HasPrefix(trimmed, "*") {
+		trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, "*"))
 	}
-	return isCommentLine(line, ext)
+	return invariantDirectiveRe.MatchString(trimmed)
 }
 
 type invariantSpan struct {
@@ -463,17 +558,13 @@ func leadingIndent(line string) int {
 	return w
 }
 
-func countBracesOutsideStrings(line, ext string, inBlockComment *bool) (int, int) {
-	code, _ := splitCodeAndComment(line, ext, inBlockComment)
-	opens := strings.Count(code, "{")
-	closes := strings.Count(code, "}")
-	return opens, closes
-}
-
 // findInvariantSpans scans a base-revision file for @invariant comments and
 // computes the 1-based inclusive line span [startLine, endLine] covering the
 // comment block and its immediately protected code block.
 func findInvariantSpans(baseText, ext string) []invariantSpan {
+	if docExtensions[ext] {
+		return nil
+	}
 	lines := strings.Split(baseText, "\n")
 	n := len(lines)
 	var spans []invariantSpan
@@ -520,42 +611,61 @@ func computeProtectedEndIdx(lines []string, codeStartIdx int, ext string) int {
 	n := len(lines)
 
 	if braceBlockExtensions[ext] {
-		// Look ahead briefly for an opening brace belonging to the declaration
-		// or statement starting at codeStartIdx.
-		maxHeader := codeStartIdx + 4
+		// Look ahead across multi-line signatures (up to 12 lines) for the
+		// block's opening brace, ignoring `{}` that appear inside `(...)`
+		// parameter lists (e.g. Go `opt struct{}`, TS `opts: { a: bool }`,
+		// JS `opts = {}`).
+		maxHeader := codeStartIdx + 12
 		if maxHeader >= n {
 			maxHeader = n - 1
 		}
-		inBlock := false
-		depth := 0
-		opened := false
 		maxEnd := codeStartIdx + 80
 		if maxEnd >= n {
 			maxEnd = n - 1
 		}
-		for k := codeStartIdx; k <= maxHeader; k++ {
-			if k > codeStartIdx && strings.TrimSpace(lines[k]) == "" {
+
+		var st lineScanState
+		parenDepth := 0
+		braceDepth := 0
+		opened := false
+
+		for k := codeStartIdx; k <= maxEnd; k++ {
+			if !opened && k > maxHeader {
 				break
 			}
-			o, c := countBracesOutsideStrings(lines[k], ext, &inBlock)
-			if o > 0 {
-				opened = true
+			if !opened && k > codeStartIdx && parenDepth == 0 && strings.TrimSpace(lines[k]) == "" {
+				break
 			}
-			depth += o - c
-			if opened && depth <= 0 {
-				return k
-			}
-			if opened {
-				for m := k + 1; m <= maxEnd; m++ {
-					om, cm := countBracesOutsideStrings(lines[m], ext, &inBlock)
-					depth += om - cm
-					if depth <= 0 {
-						return m
+			code, _ := splitCodeAndComment(lines[k], ext, &st)
+			for i := 0; i < len(code); i++ {
+				switch code[i] {
+				case '(':
+					if !opened {
+						parenDepth++
+					}
+				case ')':
+					if !opened && parenDepth > 0 {
+						parenDepth--
+					}
+				case '{':
+					if opened || parenDepth == 0 {
+						opened = true
+						braceDepth++
+					}
+				case '}':
+					if opened {
+						braceDepth--
+						if braceDepth <= 0 {
+							return k
+						}
 					}
 				}
-				return maxEnd
 			}
 		}
+		if opened {
+			return maxEnd
+		}
+
 		// Non-brace statement: protect contiguous non-blank lines (capped at 15).
 		limit := codeStartIdx + 15
 		if limit >= n {
@@ -574,9 +684,8 @@ func computeProtectedEndIdx(lines []string, codeStartIdx int, ext string) int {
 	if indentBlockExtensions[ext] {
 		baseIndent := leadingIndent(lines[codeStartIdx])
 		trimmedStart := strings.TrimSpace(lines[codeStartIdx])
-		// Strip trailing inline comment before checking for ':'.
-		inBlock := false
-		codeOnly, _ := splitCodeAndComment(trimmedStart, ext, &inBlock)
+		var st lineScanState
+		codeOnly, _ := splitCodeAndComment(trimmedStart, ext, &st)
 		if strings.HasSuffix(strings.TrimSpace(codeOnly), ":") {
 			limit := codeStartIdx + 80
 			if limit >= n {
@@ -633,9 +742,7 @@ func isLocalRuleEnabled(name string, userRules map[string]userRuleSpec) bool {
 	return true
 }
 
-func matchesInlineTestLine(line, ext string) bool {
-	inBlock := false
-	code, _ := splitCodeAndComment(line, ext, &inBlock)
+func matchesInlineTestCode(code, ext string) bool {
 	if strings.TrimSpace(code) == "" {
 		return false
 	}
@@ -675,27 +782,26 @@ func runLocalChecks(repoRoot, revRange string, stagedOnly bool, diffText string,
 		}
 		ext := strings.ToLower(filepath.Ext(relPath))
 
-		// Rule 1 & Rule 2 operate on added lines in source files.
+		// Rule 1 & Rule 2 operate on added lines in source files, sharing a
+		// single per-hunk scan state so multi-line comments and strings stay accurate.
 		if !f.isDeleted && isSourceCodeFile(relPath) {
 			scanEnglish := checkNonEnglish && !isI18nPath(relPath)
 			scanInline := checkInlineTests && !isTestFile(relPath)
 
 			for _, h := range f.hunks {
-				inBlock := false
+				var state lineScanState
 				for _, ln := range h.added {
-					if scanEnglish {
-						code, comment := splitCodeAndComment(ln.text, ext, &inBlock)
-						if hasNonASCIILetter(comment) || hasNonASCIILetter(code) {
-							findings = append(findings, localFinding{
-								Rule:    "non_english_code_or_comments",
-								File:    relPath,
-								Line:    ln.line,
-								Snippet: trimSnippet(ln.text),
-								Hint:    localRuleHints["non_english_code_or_comments"],
-							})
-						}
+					code, comment := splitCodeAndComment(ln.text, ext, &state)
+					if scanEnglish && (hasNonASCIILetter(comment) || hasNonASCIILetter(code)) {
+						findings = append(findings, localFinding{
+							Rule:    "non_english_code_or_comments",
+							File:    relPath,
+							Line:    ln.line,
+							Snippet: trimSnippet(ln.text),
+							Hint:    localRuleHints["non_english_code_or_comments"],
+						})
 					}
-					if scanInline && matchesInlineTestLine(ln.text, ext) {
+					if scanInline && matchesInlineTestCode(code, ext) {
 						findings = append(findings, localFinding{
 							Rule:    "inline_unit_tests",
 							File:    relPath,
@@ -708,8 +814,8 @@ func runLocalChecks(repoRoot, revRange string, stagedOnly bool, diffText string,
 			}
 		}
 
-		// Rule 3: @invariant anti-tampering hard lock.
-		if checkInvariant && !f.isNew {
+		// Rule 3: @invariant anti-tampering hard lock (skip doc files such as Markdown).
+		if checkInvariant && !f.isNew && !docExtensions[ext] {
 			reportedSpan := map[int]bool{}
 
 			// Trigger A: direct edit/deletion of any @invariant comment line.
@@ -752,7 +858,6 @@ func runLocalChecks(repoRoot, revRange string, stagedOnly bool, diffText string,
 							break
 						}
 						for _, ins := range h.insertions {
-							// Insertion strictly inside the protected span.
 							if ins.beforeOld > sp.startLine && ins.beforeOld <= sp.endLine {
 								hitLine = ins.newLine
 								break
@@ -792,6 +897,30 @@ func canonicalPathCandidates(p string) []string {
 	return out
 }
 
+// expandGlobPatternCandidates resolves symlinks on the static parent prefix
+// before the first glob metacharacter so patterns like ~/work/* or
+// /tmp/secret/* match repos whose git toplevel resolves symlinks.
+func expandGlobPatternCandidates(patSlash string) []string {
+	out := []string{patSlash}
+	metaIdx := strings.IndexAny(patSlash, "*?[")
+	if metaIdx < 0 {
+		return out
+	}
+	slashIdx := strings.LastIndexByte(patSlash[:metaIdx], '/')
+	if slashIdx <= 0 {
+		return out
+	}
+	staticPrefix := patSlash[:slashIdx]
+	globSuffix := patSlash[slashIdx+1:]
+	for _, cand := range canonicalPathCandidates(filepath.FromSlash(staticPrefix)) {
+		rebuilt := cand + "/" + globSuffix
+		if rebuilt != patSlash {
+			out = append(out, rebuilt)
+		}
+	}
+	return out
+}
+
 func matchLocalOnlyEntry(repoSlash, rawPattern string) bool {
 	pat := strings.TrimSpace(rawPattern)
 	if pat == "" {
@@ -824,18 +953,20 @@ func matchLocalOnlyEntry(repoSlash, rawPattern string) bool {
 		return false
 	}
 
-	// Glob matching against repoRoot and each ancestor directory so a pattern
-	// like /srv/secret/* matches both /srv/secret/repo and nested subrepos.
-	cur := repoSlash
-	for {
-		if ok, err := filepath.Match(patSlash, cur); err == nil && ok {
-			return true
+	// Glob matching against repoRoot and each ancestor directory (with
+	// symlink resolution on the pattern's static parent prefix).
+	for _, patCand := range expandGlobPatternCandidates(patSlash) {
+		cur := repoSlash
+		for {
+			if ok, err := filepath.Match(patCand, cur); err == nil && ok {
+				return true
+			}
+			idx := strings.LastIndexByte(cur, '/')
+			if idx <= 0 {
+				break
+			}
+			cur = cur[:idx]
 		}
-		idx := strings.LastIndexByte(cur, '/')
-		if idx <= 0 {
-			break
-		}
-		cur = cur[:idx]
 	}
 	return false
 }

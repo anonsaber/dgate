@@ -100,7 +100,11 @@ func buildQuestions(mode string, userRules map[string]userRuleSpec) (map[string]
 		}
 		ruleMode := spec.Mode
 		if ruleMode == "" {
-			ruleMode = "all"
+			if _, isBuiltin := builtinCloudRules[qid]; isBuiltin {
+				ruleMode = "with_docs"
+			} else {
+				ruleMode = "all"
+			}
 		}
 		if ruleMode != "all" && ruleMode != mode {
 			// If a built-in cloud rule is explicitly narrowed away from this mode, remove it.

@@ -383,8 +383,13 @@ func Run(args []string, stdout, stderr io.Writer) int {
 					DiffHash:     diffHash,
 					LintReminder: lintReminderText,
 				})
-			} else if *verbose {
-				fmt.Fprintf(stdout, "[dgate] pass (dismissed: %s, diff=%s)\n", reason, diffHash)
+			} else {
+				if *verbose {
+					fmt.Fprintf(stdout, "[dgate] pass (dismissed: %s, diff=%s)\n", reason, diffHash)
+				}
+				if lintReminderText != "" {
+					fmt.Fprintf(stdout, "[dgate] lint reminder: %s\n", lintReminderText)
+				}
 			}
 			return 0
 		}
@@ -397,8 +402,13 @@ func Run(args []string, stdout, stderr io.Writer) int {
 					DiffHash:     diffHash,
 					LintReminder: lintReminderText,
 				})
-			} else if *verbose {
-				fmt.Fprintf(stdout, "[dgate] pass (dismissed, diff=%s)\n", diffHash)
+			} else {
+				if *verbose {
+					fmt.Fprintf(stdout, "[dgate] pass (dismissed, diff=%s)\n", diffHash)
+				}
+				if lintReminderText != "" {
+					fmt.Fprintf(stdout, "[dgate] lint reminder: %s\n", lintReminderText)
+				}
 			}
 			return 0
 		}
@@ -574,6 +584,9 @@ func Run(args []string, stdout, stderr io.Writer) int {
 					})
 				} else {
 					fmt.Fprintf(stderr, "[dgate] anti-loop bypass: diff %s already prompted %d/%d times; allowing pass.\n", diffHash, entry.Blocks, maxRetriesVal)
+					if lintReminderText != "" {
+						fmt.Fprintf(stdout, "[dgate] lint reminder: %s\n", lintReminderText)
+					}
 				}
 				return 0
 			}

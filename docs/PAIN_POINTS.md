@@ -1,62 +1,58 @@
-# 核心痛点分析（经批判性审视）
+# Core Pain Points (Critically Examined)
 
-> 本文档记录在批判性审视“模型与 Agent 持续变强”这一前提后，剔除伪需求与错位目标、最终保留下来的真实核心痛点。  
-> 配套的减法与重构方向见 [`SCOPE_REDUCTION.md`](SCOPE_REDUCTION.md)，当前实现设计见 [`DESIGN.md`](DESIGN.md)。
+> This document records the real, durable pain points that remain after critically evaluating the premise that frontier models and coding agents keep getting stronger—stripping out pseudo-requirements and misaligned goals.  
+> Related docs: [`SCOPE_REDUCTION.md`](SCOPE_REDUCTION.md) (scope reduction & evolution) | [`FEATURES.md`](FEATURES.md) (feature inventory & boundaries) | [`DESIGN.md`](DESIGN.md) (architecture & reference).
 
-## 总前提：卸载“监督 AI”的日常心智负担
+## Core Premise: Offload the Daily Mental Tax of Supervising AI
 
-作为高杠杆 / Vibe Coding 主导者，核心诉求只有一个：
+For a high-leverage / vibe-coding workflow, there is one overarching goal:
 
-> **只想把注意力留在“意图与结果”上，不想持续消耗脑力去充当 AI 的专职监工（提防它偷懒、忘事或暗中埋雷）。**
+> **Keep human attention on intent and outcomes—not on acting as a full-time supervisor watching whether the AI got lazy, forgot a rule, or silently broke a working constraint.**
 
-同时需要承认一条现实边界：**绝对的“零注意力”是不可能的**。现实里能达到的上限，是将注意力从**“每轮对话持续盯防”**降维成**“仅在首次定规矩或立非标准特例时拍一次板/打一次锁，之后交由自动化闭环静默执行”**。
-
----
-
-## 经得起批判的 3 条核心痛点
-
-以下 3 条痛点不会因为前沿模型再强一两代而自然消失：
-
-### 1. 软约束在长程任务中必然失效（纪律失忆）
-
-将规范写在 `AGENTS.md` / `CLAUDE.md` 或全局 System Prompt 中，本质上是**开环的口头叮嘱**，存在 4 个底层物理限制：
-
-- **注意力衰减（Recency Bias）**：规则注入在会话最开头；聊到第 20~30 轮后，上下文被报错堆栈、工具输出和局部代码填满，开头规矩的注意力权重趋近于零。
-- **上下文压缩丢失**：长会话触发 compact / 摘要后，细粒度工程约束往往最先被压丢。
-- **预训练先验强于提示词**：模型在海量常规代码上形成的强烈习惯（如顺手写内联单测、偏好“教科书范式”），在局部上下文里极易碾压开头的自然语言叮嘱。
-- **开环无验收**：只有开头提醒、没有交卷前闭环核验，本质上永远只是“软建议”。
-
-典型表现：长对话或跨会话后，AI 顺手漏更文档、用敷衍 mock / 样板单测糊弄验收、违背既定个人工程契约。
-
-### 2. 现实环境的“非标准实现”缺少防篡改保护
-
-真实工程充满受限于**网络环境、私有接口、老旧依赖、硬件怪癖或账号权限**而被迫做出的非标准写法——教科书上“不规范”，但现实里“不这么写根本跑不通”。
-
-这类代码在 AI 协作下面临双向风险：
-
-- **后续 AI 好心改坏**：新会话的 AI 读到这段“不规范”代码时，受预训练“标准最佳实践”惯性驱动，极易顺手重构回标准实现，直接把现实环境改挂。
-- **常规审查工具反噬**：按行业通用范式检查代码的门禁/审查工具，反而会把这些现实特例当成缺陷反复拦截。
-
-如果缺少紧贴代码的显式理由标记与防篡改硬锁，这类现实约束几乎必然在多轮迭代中被腐蚀。
-
-### 3. 缺少跨 Agent 的“单点配置 + 后台静默执行层”
-
-同时在 Claude Code、Antigravity（`agy`）、Codex CLI、Omnigent 及 Git 工作流等多工具、多仓库间切换时，存在两重摩擦：
-
-- **配置碎片化**：各家客户端规则文件路径、加载时机、子 Agent 继承行为互不兼容，在每个工具和每个新仓库里重复维护规则成本极高。
-- **质检过程反过来收“注意力税”**：如果外部工具在检查过程中频繁弹窗、抛出内部细节（分数、hash、规则名）要求人类拍板，反而违背了“不关注 AI 可能出的问题”的初衷。纯 AI 纪律与工程规范问题，应当全部在后台由「门禁 ↔ 主 AI」内部静默消化，只在最终交付干净结果时面向用户。
+At the same time, we must acknowledge one hard boundary: **absolute "zero attention" is impossible**. The realistic ceiling is collapsing attention from **"continuous vigilance on every turn"** down to **"making one deliberate decision or setting one lock when defining a rule or real-world exception, then letting an automated silent loop enforce it thereafter."**
 
 ---
 
-## 批判性边界：明确剥离的伪痛点与错位目标
+## 3 Durable Pain Points That Survive Stronger Models
 
-以下问题**不应**归入此类轻量外部工具解决，避免本末倒置：
+The following 3 pain points will not naturally disappear just because frontier models advance another generation or two:
 
-- **❌ 企图用轻量 diff 分类器抓逻辑 bug 或 API 破坏**  
-  功能正确性的真正护城河是**确定性编译/类型检查 + 真实环境 E2E 测试**，而不是让一个看不到完整上下文的轻量模型靠审 diff 去猜有没有 bug。
-- **❌ 用灰色区弹窗把技术审稿转嫁给人类**  
-  把模型自己拿不准的纪律嫌疑抛给人类选 1/2/3，本质上是在重新消耗人类的监督注意力。
-- **❌ 幻想“零成本读心”**  
-  现实非标准实现越个性，外部自动系统越不可能在没有任何显式标记的情况下，分辨“用户刻意妥协”还是“AI 偷懒糊弄”。首次立锁的那一次明确确认不可省略。
-- **❌ 用外部门禁代替健康的会话切分**  
-  单次会话拉到 40~50 轮导致的上下文腐烂，根本解法仍是及时 `commit` 与重开干净上下文；外部门禁只负责纪律防忘与硬锁兜底，治标不治本。
+### 1. Soft Constraints Inevitably Decay in Long-Horizon Sessions (Discipline Amnesia)
+
+Putting rules in `AGENTS.md`, `CLAUDE.md`, or a global system prompt is fundamentally an **open-loop verbal reminder** subject to four structural limits:
+
+- **Attention decay (recency bias)**: instructions sit at the start of the conversation; by turn 20–30, context is dominated by stack traces, tool outputs, and local code snippets, pushing early rules near zero attention weight.
+- **Compaction loss**: when long sessions compact or summarize context, fine-grained engineering rules are usually the first details compressed away.
+- **Pretraining priors overpower prompts**: strong habits baked in during pretraining (such as dropping inline unit tests into source files or refactoring toward "textbook patterns") routinely override natural-language reminders in local context.
+- **Open-loop without verification**: reminding at session start without checking before completion is always just a soft suggestion.
+
+Typical symptoms: across long or multi-session tasks, the AI forgets to update docs, writes boilerplate/mock-heavy unit tests instead of real verification, or drifts away from established personal engineering contracts.
+
+### 2. Real-World Non-Standard Implementations Lack Tamper Protection
+
+Real engineering is full of non-standard code forced by **network environments, private APIs, legacy dependencies, hardware quirks, or account permissions**—patterns that look "wrong" in textbooks but are required for the system to actually work.
+
+Under AI collaboration, this code faces a two-sided risk:
+
+- **Well-meaning AI regressions**: a fresh AI session reads the "unidiomatic" code, gets pulled by its pretraining prior toward textbook best practices, and "cleans it up"—breaking the real environment.
+- **Generic reviewer backlash**: conventional review tools judge against generic industry norms and repeatedly flag these intentional real-world constraints as defects.
+
+Without an inline rationale marker right next to the code and a deterministic anti-tampering lock, real-world workarounds almost inevitably erode across iterations.
+
+### 3. Lack of a Cross-Agent Single-Point Config & Silent Background Enforcement Layer
+
+Switching across Claude Code, Antigravity, Codex CLI, Omnigent, and Git workflows creates two layers of friction:
+
+- **Fragmented configuration**: each client uses different rule file paths, loading hooks, and sub-agent inheritance behavior; maintaining duplicate rules across tools and repositories does not scale.
+- **Quality gates charging an "attention tax"**: if an external tool frequently pops up menus showing internal hashes, probability scores, and `1/2/3` choices for a human to adjudicate, it defeats the goal of offloading AI supervision. Pure AI discipline issues belong in a silent background loop (`gate <-> main AI`), surfacing only clean final results to the user.
+
+---
+
+## Critical Boundaries: Pseudo-Pain Points & Misaligned Goals to Exclude
+
+The following problems should **not** be assigned to a lightweight external gate:
+
+- **Using a lightweight diff classifier to catch deep logic bugs or API breaks**: the real moat for functional correctness is **deterministic compilers / type checkers + real E2E tests**, not asking a context-blind classifier to guess whether a diff has a bug.
+- **Offloading technical review to humans via gray-zone popups**: pushing uncertain discipline flags to a human with `1/2/3` options re-imposes the exact supervision burden we want to eliminate.
+- **Expecting zero-cost mind reading**: the more specific a real-world workaround is, the less any automated system can distinguish "intentional user compromise" from "AI shortcut" without an explicit marker. That first explicit lock cannot be skipped.
+- **Replacing healthy session hygiene with an external gate**: context rot from 40–50 turn sessions is solved by timely commits and starting fresh sessions; an external gate only provides deterministic locks and forgetfulness guardrails, not a cure for bloated sessions.

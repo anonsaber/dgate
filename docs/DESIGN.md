@@ -9,7 +9,7 @@
 Rather than acting as an all-purpose lightweight code reviewer (where a context-blind classifier tries to guess logic bugs or API breaks and interrupts humans with gray-zone menus), `dgate` focuses strictly on three durable gaps that persist even as frontier models grow stronger:
 1. **Soft prompt drift in long sessions**: personal engineering rules written in `AGENTS.md` / `CLAUDE.md` fade after 20–30 turns or context compaction.
 2. **Real-world non-standard implementations (`@invariant`)**: environment-constrained workarounds get silently "cleaned up" back into textbook patterns by later sessions.
-3. **Cross-agent single-point config & silent execution**: one `~/.config/dgate/config.toml` works across Claude Code, Antigravity (`agy`), Codex CLI, Omnigent, and Git `pre-push`, resolving AI discipline issues silently in the background (`gate <-> main AI`) without interrupting the user.
+3. **Cross-agent single-point config & silent execution**: one `~/.config/dgate/config.toml` works across Claude Code, Antigravity, Codex CLI, Omnigent, and Git `pre-push`, resolving AI discipline issues silently in the background (`gate <-> main AI`) without interrupting the user.
 
 ## 2. Architecture
 
@@ -84,3 +84,36 @@ Antigravity's `hooks.json` executes commands in the `hooks.json` directory (pass
 - `SessionStart`: runs `dgate context` and emits `{"injectSteps":[{"systemMessage":{"systemMessage":"..."}}]}` (or `{}` when empty).
 - `Stop`: passes through non-`NO_TOOL_CALL` termination reasons (`USER_CANCELED`, `ERROR`, `MAX_INVOCATIONS`, ...); otherwise resolves repo from `cwd`/`workspacePaths[0]`, runs the gate, and maps any exit `2` (`BLOCKED` or `VERIFY`) to `{"decision":"continue","reason":"..."}` with exit `0` so the agent resolves it silently in the background.
 - Invalid/empty stdin or unsupported events fail open with `{}` and exit `0`.
+
+## 3. CLI, Environment Variables & Hook Reference
+
+### 3.1 Subcommands & Common Flags
+- `dgate [--repo <path>] [--range <rev..rev>] [--staged] [--config <path>] [--dry-run] [--json] [--verbose] [--force] [--skip] [--strict-api] [--threshold <0..1>] [--max-tokens <n>] [--max-retries <n>] [--timeout <sec>] [--lint-reminder=true|false]`
+- `dgate --dismiss <diff_hash|current> [--reason "<text>"]` (deprecated alias: `--allow`)
+- `dgate context [--config <path>]` — emits `userinfo` for `SessionStart` hooks (hard limit: 512 non-whitespace chars).
+- `dgate log [--limit <n>] [--dismissed] [--repo <path|.>] [--status <status>] [--json] [--config <path>]` — inspects the global JSONL audit log.
+- `dgate hook agy [--config <path>]` — native Antigravity `hooks.json` adapter.
+
+### 3.2 Environment Variables
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `GEMINI_API_KEY` | none | Google AI Studio API key (takes precedence over `api_key` in `config.toml`; fails open unless `--strict-api`) |
+| `DGATE_MODEL` | `gemini-decision-2` | Layer 2 model name |
+| `DGATE_ENDPOINT` | `https://generativelanguage.googleapis.com/v1beta/decisions` | Decisions API endpoint URL |
+| `DGATE_THRESHOLD` | `0.75` | Layer 2 `VERIFY` threshold in `[0, 1]` |
+| `DGATE_MAX_TOKENS` | `37500` | Estimated input token budget per request |
+| `DGATE_MAX_RETRIES` | `2` | Maximum consecutive Layer 2 `VERIFY` prompts on identical diff before anti-loop pass (never bypasses Layer 1) |
+| `DGATE_TIMEOUT` | `15.0` | HTTP timeout in seconds |
+| `DGATE_LINT_REMINDER` | `1` | Set to `0` to disable stack-specific lint reminders |
+| `DGATE_ALLOW_PROJECT_CONFIG` | `1` | Set to `0` to ignore `<repo>/.dgate/project.toml` globally |
+| `DGATE_LOG_FILE` | `$XDG_STATE_HOME/dgate/events.jsonl` | Global JSONL audit log path (fallback `~/.local/state/dgate/events.jsonl`) |
+| `DGATE_LOG_ENABLED` | `1` | Set to `0` to disable global audit logging |
+| `DGATE_CONFIG_FILE` | `~/.config/dgate/config.toml` | Unified global TOML config file path |
+| `DGATE_SKIP` | empty | Set to `1` / `true` / `yes` to temporarily bypass checks |
+
+### 3.3 Hook Templates (`hooks/`)
+- `hooks/antigravity-hooks.json` → `~/.gemini/config/hooks.json` (`SessionStart` + `Stop` via `dgate hook agy`)
+- `hooks/claude-settings.json` → `~/.claude/settings.json` (`SessionStart` + `Stop`)
+- `hooks/omnigent-policy.yaml` → Omnigent global verification gate
+- `hooks/git-pre-push.sh` → global Git `core.hooksPath` `pre-push` hook

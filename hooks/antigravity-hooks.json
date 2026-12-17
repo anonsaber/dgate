@@ -1,23 +1,15 @@
 {
-  "hooks": {
+  "dgate": {
     "SessionStart": [
       {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "dgate context"
-          }
-        ]
+        "type": "command",
+        "command": "dgate hook agy"
       }
     ],
     "Stop": [
       {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "dgate"
-          }
-        ]
+        "type": "command",
+        "command": "dgate hook agy"
       }
     ]
   }

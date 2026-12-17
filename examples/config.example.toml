@@ -13,6 +13,10 @@
 # Decisions API endpoint URL (env: DGATE_ENDPOINT)
 #endpoint = "https://generativelanguage.googleapis.com/v1beta/decisions"
 
+# Google AI Studio API key (env: GEMINI_API_KEY takes precedence over this
+# value). Keep the file private: chmod 600 ~/.config/dgate/config.toml
+#api_key = ""
+
 # High-confidence direct-block threshold in [0, 1] (env: DGATE_THRESHOLD)
 #threshold = 0.75
 

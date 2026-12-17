@@ -59,7 +59,7 @@ dgate --json --threshold 0.80
 The `hooks/` and `examples/` directories ship ready-to-use configurations and example templates:
 
 - `hooks/claude-settings.json`: merge into `~/.claude/settings.json` (Claude Code `Stop` hook)
-- `hooks/antigravity-hooks.json`: merge into `~/.gemini/config/hooks.json` (Antigravity `Stop` hook)
+- `hooks/antigravity-hooks.json`: merge into `~/.gemini/config/hooks.json` (Antigravity `SessionStart` + `Stop` hooks via the native `dgate hook agy` subcommand; Antigravity pipes hook JSON on stdin and requires strict protojson on stdout with exit `0`)
 - `hooks/omnigent-policy.yaml`: plug into the Omnigent global verification gate
 - `hooks/git-pre-push.sh`: configure as a global Git `pre-push` hook
 - `examples/config.example.toml`: copy to `~/.config/dgate/config.toml` to customize cross-repository preference rules, optional top-level settings, and your user profile / communication style (automatically injected via `dgate context` on `SessionStart`, **hard limit of 512 non-whitespace characters** on `userinfo` — exceeding it exits `2` and blocks)
@@ -78,6 +78,9 @@ All global settings live in a single optional TOML file at `~/.config/dgate/conf
 #timeout = 15.0
 #lint_reminder = true
 
+# API key (the GEMINI_API_KEY env var takes precedence over this value):
+#api_key = ""
+
 # User profile injected via `dgate context` (<= 512 non-whitespace chars):
 userinfo = "I am a vibe-coding user. Report conclusions in plain language."
 
@@ -94,7 +97,7 @@ Precedence is strictly: **CLI flag > environment variable > config.toml > built-
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `GEMINI_API_KEY` | none | Google AI Studio API key (when unset, fails open and skips by default; add `--strict-api` to block on failure instead) |
+| `GEMINI_API_KEY` | none | Google AI Studio API key (takes precedence over `api_key` in config.toml; when both are unset, fails open and skips by default; add `--strict-api` to block on failure instead) |
 | `DGATE_MODEL` | `gemini-decision-2` | Model name |
 | `DGATE_ASK_THRESHOLD` | `0.45` | Gray-zone threshold for asking the user `[0, 1]` (set to `>= DGATE_THRESHOLD` to disable) |
 | `DGATE_THRESHOLD` | `0.75` | High-confidence direct-block threshold `[0, 1]` |

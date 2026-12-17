@@ -141,7 +141,19 @@ func runContext(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// RunWithStdin is Run plus an explicit stdin reader (used by the Antigravity
+// `hook agy` subcommand). Passing nil falls back to os.Stdin.
+func RunWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "hook" {
+		return runHookCommand(args[1:], stdin, stdout, stderr)
+	}
+	return Run(args, stdout, stderr)
+}
+
 func Run(args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "hook" {
+		return runHookCommand(args[1:], os.Stdin, stdout, stderr)
+	}
 	if len(args) > 0 && args[0] == "context" {
 		return runContext(args[1:], stdout, stderr)
 	}
@@ -430,7 +442,12 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	// Resolve the API key: GEMINI_API_KEY env var > config.toml api_key >
+	// empty. An empty key still fails open (exit 0) unless --strict-api.
 	apiKey := strings.TrimSpace(os.Getenv("GEMINI_API_KEY"))
+	if apiKey == "" && cfg.APIKey != nil {
+		apiKey = strings.TrimSpace(*cfg.APIKey)
+	}
 	if apiKey == "" {
 		fmt.Fprintln(stderr, "[dgate] skipped: GEMINI_API_KEY is not set (use --strict-api to fail closed).")
 		if *strictAPI {

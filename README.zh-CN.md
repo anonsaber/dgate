@@ -59,7 +59,7 @@ dgate --json --threshold 0.80
 `hooks/` 和 `examples/` 目录下已提供开箱即用的配置与示例模板：
 
 - `hooks/claude-settings.json`：合并到 `~/.claude/settings.json`（Claude Code `Stop` 钩子）
-- `hooks/antigravity-hooks.json`：合并到 `~/.gemini/config/hooks.json`（Antigravity `Stop` 钩子）
+- `hooks/antigravity-hooks.json`：合并到 `~/.gemini/config/hooks.json`（Antigravity `SessionStart` + `Stop` 钩子，通过原生 `dgate hook agy` 子命令接入；Antigravity 通过 stdin 传入钩子 JSON，要求 stdout 输出严格 protojson 并以 exit `0` 结束）
 - `hooks/omnigent-policy.yaml`：接入 Omnigent 全局验证门禁
 - `hooks/git-pre-push.sh`：配置为全局 Git `pre-push` 钩子
 - `examples/config.example.toml`：复制到 `~/.config/dgate/config.toml`，统一配置跨仓库偏好规则、可选顶层设置与用户画像/沟通风格（`SessionStart` 通过 `dgate context` 自动注入，`userinfo` **硬性限制不超过 512 个非空白字符**，超限直接退出 `2` 拦截）
@@ -78,6 +78,9 @@ dgate --json --threshold 0.80
 #timeout = 15.0
 #lint_reminder = true
 
+# API Key（GEMINI_API_KEY 环境变量优先于此值）：
+#api_key = ""
+
 # 通过 `dgate context` 注入的用户画像（不超过 512 个非空白字符）：
 userinfo = "我是 vibe coding 用户，请用平实的语言汇报结论。"
 
@@ -94,7 +97,7 @@ enabled = false
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `GEMINI_API_KEY` | 无 | Google AI Studio API Key（未设置时默认 fail-open 跳过，加 `--strict-api` 可改为失败拦截） |
+| `GEMINI_API_KEY` | 无 | Google AI Studio API Key（优先于 config.toml 中的 `api_key`；两者均未设置时默认 fail-open 跳过，加 `--strict-api` 可改为失败拦截） |
 | `DGATE_MODEL` | `gemini-decision-2` | 模型名 |
 | `DGATE_ASK_THRESHOLD` | `0.45` | 灰色区询问用户阈值 `[0, 1]`（设为 `>= DGATE_THRESHOLD` 可关闭） |
 | `DGATE_THRESHOLD` | `0.75` | 高置信直接拦截阈值 `[0, 1]` |

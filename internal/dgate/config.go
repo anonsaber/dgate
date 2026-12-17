@@ -62,15 +62,16 @@ func isNotExist(err error) bool {
 // can distinguish "unset" from an explicitly written zero value such as
 // lint_reminder = false or max_retries = 0.
 type fileConfig struct {
-	Model        *string             `toml:"model"`
-	Endpoint     *string             `toml:"endpoint"`
-	Threshold    *float64            `toml:"threshold"`
-	AskThreshold *float64            `toml:"ask_threshold"`
-	MaxTokens    *int                `toml:"max_tokens"`
-	MaxRetries   *int                `toml:"max_retries"`
-	Timeout      *float64            `toml:"timeout"`
-	LintReminder *bool               `toml:"lint_reminder"`
-	UserInfo     string              `toml:"userinfo"`
+	Model        *string                 `toml:"model"`
+	Endpoint     *string                 `toml:"endpoint"`
+	APIKey       *string                 `toml:"api_key"`
+	Threshold    *float64                `toml:"threshold"`
+	AskThreshold *float64                `toml:"ask_threshold"`
+	MaxTokens    *int                    `toml:"max_tokens"`
+	MaxRetries   *int                    `toml:"max_retries"`
+	Timeout      *float64                `toml:"timeout"`
+	LintReminder *bool                   `toml:"lint_reminder"`
+	UserInfo     string                  `toml:"userinfo"`
 	Rules        map[string]userRuleSpec `toml:"rules"`
 }
 

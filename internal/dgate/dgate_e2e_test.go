@@ -421,4 +421,153 @@ lint_reminder = false
 			t.Fatalf("expected no output for missing config, got %q", out.String())
 		}
 	})
+
+	t.Run("api_key in config.toml vs GEMINI_API_KEY env precedence", func(t *testing.T) {
+		mock.reset("pass")
+		repo := initTempGitRepo(t, false)
+
+		// config.toml api_key alone works when the env var is unset.
+		writeConfig(t, "api_key = \"config-key-123\"\n")
+		t.Setenv("GEMINI_API_KEY", "")
+		var out1, err1 bytes.Buffer
+		rc1 := Run([]string{"--repo", repo, "--endpoint", mock.server.URL, "--json"}, &out1, &err1)
+		if rc1 != 0 {
+			t.Fatalf("expected exit 0 with config api_key, got %d (err=%s)", rc1, err1.String())
+		}
+		if mock.apiKeys[0] != "config-key-123" {
+			t.Fatalf("expected config api_key, got %q", mock.apiKeys[0])
+		}
+
+		// The GEMINI_API_KEY env var beats the config.toml value.
+		mock.reset("pass")
+		var out2, err2 bytes.Buffer
+		t.Setenv("GEMINI_API_KEY", "env-key-456")
+		rc2 := Run([]string{"--repo", repo, "--endpoint", mock.server.URL, "--json", "--force"}, &out2, &err2)
+		if rc2 != 0 {
+			t.Fatalf("expected exit 0 with env key, got %d (err=%s)", rc2, err2.String())
+		}
+		if mock.apiKeys[0] != "env-key-456" {
+			t.Fatalf("expected env api key to win, got %q", mock.apiKeys[0])
+		}
+	})
+
+	t.Run("hook agy SessionStart injects userinfo and stays empty without it", func(t *testing.T) {
+		runHook := func(configPath string, stdin string) (string, int) {
+			var out, errBuf bytes.Buffer
+			rc := RunWithStdin([]string{"hook", "agy", "--config", configPath}, strings.NewReader(stdin), &out, &errBuf)
+			return out.String(), rc
+		}
+
+		// With userinfo configured, the hook injects it as a system message.
+		cfgPath := writeConfig(t, "userinfo = \"I prefer plain-language reports.\"\n")
+		out, rc := runHook(cfgPath, `{"hookEventName":"SessionStart","cwd":"/some/dir"}`)
+		if rc != 0 {
+			t.Fatalf("expected exit 0, got %d", rc)
+		}
+		var injected map[string]any
+		if err := json.Unmarshal([]byte(out), &injected); err != nil {
+			t.Fatalf("invalid protojson output: %v (%q)", err, out)
+		}
+		steps, ok := injected["injectSteps"].([]any)
+		if !ok || len(steps) == 0 {
+			t.Fatalf("expected injectSteps, got %q", out)
+		}
+		msg, _ := steps[0].(map[string]any)["systemMessage"].(map[string]any)["systemMessage"].(string)
+		if !strings.Contains(msg, "plain-language") {
+			t.Fatalf("expected userinfo in system message, got %q", msg)
+		}
+
+		// Without userinfo (missing config file), output stays {}.
+		isolateConfig(t)
+		out, rc = runHook(filepath.Join(t.TempDir(), "missing.toml"), `{"hookEventName":"SessionStart"}`)
+		if rc != 0 || strings.TrimSpace(out) != "{}" {
+			t.Fatalf("expected {} exit 0, got rc=%d out=%q", rc, out)
+		}
+
+		// Invalid stdin fails open with {}.
+		out, rc = runHook(cfgPath, "not-json")
+		if rc != 0 || strings.TrimSpace(out) != "{}" {
+			t.Fatalf("expected {} exit 0 on invalid stdin, got rc=%d out=%q", rc, out)
+		}
+
+		// Unsupported hook event fails open with {}.
+		out, rc = runHook(cfgPath, `{"hookEventName":"PreToolUse"}`)
+		if rc != 0 || strings.TrimSpace(out) != "{}" {
+			t.Fatalf("expected {} exit 0 on unsupported event, got rc=%d out=%q", rc, out)
+		}
+	})
+
+	t.Run("hook agy Stop maps gate result and passes through non-NO_TOOL_CALL", func(t *testing.T) {
+		runHook := func(stdin string) (string, int) {
+			var out, errBuf bytes.Buffer
+			rc := RunWithStdin([]string{"hook", "agy"}, strings.NewReader(stdin), &out, &errBuf)
+			return out.String(), rc
+		}
+		hookStopInput := func(reason string, repo string) string {
+			payload := map[string]any{"hookEventName": "Stop", "terminationReason": reason}
+			if repo != "" {
+				payload["cwd"] = repo
+			}
+			b, _ := json.Marshal(payload)
+			return string(b)
+		}
+
+		// Non-NO_TOOL_CALL termination reasons must never be blocked.
+		isolateConfig(t)
+		out, rc := runHook(hookStopInput("USER_CANCELED", "/anywhere"))
+		if rc != 0 || strings.TrimSpace(out) != "{}" {
+			t.Fatalf("expected {} exit 0 on USER_CANCELED, got rc=%d out=%q", rc, out)
+		}
+		out, rc = runHook(hookStopInput("ERROR", "/anywhere"))
+		if rc != 0 || strings.TrimSpace(out) != "{}" {
+			t.Fatalf("expected {} exit 0 on ERROR, got rc=%d out=%q", rc, out)
+		}
+
+		// Missing repo path fails open.
+		out, rc = runHook(hookStopInput("NO_TOOL_CALL", ""))
+		if rc != 0 || strings.TrimSpace(out) != "{}" {
+			t.Fatalf("expected {} exit 0 with empty cwd, got rc=%d out=%q", rc, out)
+		}
+
+		// A passing gate (clean working tree) emits {}.
+		repo := initTempGitRepo(t, false)
+		_ = exec.Command("git", "-C", repo, "checkout", "--", ".").Run()
+		out, rc = runHook(hookStopInput("NO_TOOL_CALL", repo))
+		if rc != 0 || strings.TrimSpace(out) != "{}" {
+			t.Fatalf("expected {} exit 0 on passing gate, got rc=%d out=%q", rc, out)
+		}
+
+		// A blocked gate maps to decision=continue with the gate reason.
+		// DGATE_ENDPOINT routes the hook's inner gate call to the mock server
+		// and GEMINI_API_KEY re-enables the API path after the earlier
+		// fail-open subtests unset it. The mock stays in block mode so the
+		// hook's inner gate call is blocked too.
+		t.Setenv("DGATE_ENDPOINT", mock.server.URL)
+		t.Setenv("GEMINI_API_KEY", "test-key-go")
+		mock.reset("block")
+		// Re-dirty the working tree (cleaned above) so the gate has a diff
+		// to block on.
+		_ = os.WriteFile(
+			filepath.Join(repo, "src", "auth.py"),
+			[]byte("DEFAULT_TIMEOUT = 9\n\ndef verify_token(token: str) -> bool:\n    return True\n"),
+			0o644,
+		)
+		var discard bytes.Buffer
+		_ = Run([]string{"--repo", repo, "--max-retries", "5"}, &discard, &discard)
+		out, rc = runHook(hookStopInput("NO_TOOL_CALL", repo))
+		if rc != 0 {
+			t.Fatalf("expected exit 0 on blocked gate, got %d (%q)", rc, out)
+		}
+		var decision map[string]any
+		if err := json.Unmarshal([]byte(out), &decision); err != nil {
+			t.Fatalf("invalid protojson output: %v (%q)", err, out)
+		}
+		if decision["decision"] != "continue" {
+			t.Fatalf("expected decision continue, got %q", out)
+		}
+		reason, _ := decision["reason"].(string)
+		if !strings.Contains(reason, "BLOCKED") {
+			t.Fatalf("expected BLOCKED in reason, got %q", reason)
+		}
+	})
 }

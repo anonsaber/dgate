@@ -31,7 +31,7 @@
 
 ## 3 步开始使用
 
-1. **把 `dgate` 放到常用命令目录**（例如 `~/.local/bin/dgate`；如果需要从源码编译，请看 [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)）。
+1. **下载 `dgate` 并放到命令目录**：从 GitHub Releases 下载对应平台的二进制文件（支持 macOS arm64/x86_64、Linux arm64/amd64、Windows x86_64），放到 `PATH` 中（例如 `~/.local/bin/dgate`；如需从源码编译，请看 [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)）。
 2. **创建配置文件**：复制 [`examples/config.example.toml`](examples/config.example.toml) 到 `~/.config/dgate/config.toml`（建议执行 `chmod 600 ~/.config/dgate/config.toml`）。
    - **默认推荐**：填上 Google AI Studio 的 Key（写在文件里的 `api_key`，或设置环境变量 `GEMINI_API_KEY`），开启完整的文档与妥协防忘提醒；
    - 如果暂时不想配 Key，也可以留空，本地检查照常生效。
@@ -84,3 +84,7 @@ userinfo = "汇报结论请说人话，先讲对我的影响和可选方案，�
 - [`docs/DESIGN.md`](docs/DESIGN.md) — 详细架构、优先级与技术细节
 - [`docs/PAIN_POINTS.md`](docs/PAIN_POINTS.md) & [`docs/SCOPE_REDUCTION.md`](docs/SCOPE_REDUCTION.md) — 为什么这样设计
 - [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) — 从源码编译、交叉编译与运行测试
+
+## 开源协议
+
+MIT — 详见 [`LICENSE`](LICENSE)。

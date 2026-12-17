@@ -63,3 +63,12 @@ docker run --rm -u "$(id -u):$(id -g)" \
   -e HOME=/tmp -e GOCACHE=/tmp/gocache -e GOMODCACHE=/tmp/gomodcache \
   golang:1.22 bash -c 'go vet ./... && go test -v ./... && CGO_ENABLED=0 make build'
 ```
+
+## Publishing a Release
+
+Pushing a version tag matching `v*` triggers [`.github/workflows/release.yml`](../.github/workflows/release.yml), which runs `go vet` and `go test`, cross-compiles all 5 static binaries (`darwin/arm64`, `darwin/amd64`, `linux/arm64`, `linux/amd64`, `windows/amd64`) plus `SHA256SUMS.txt`, and publishes a GitHub Release automatically:
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```

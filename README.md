@@ -31,7 +31,7 @@ A quiet background guardrail for AI coding tools (**Claude Code**, **Antigravity
 
 ## Quick Start
 
-1. **Put `dgate` on your `PATH`** (for example `~/.local/bin/dgate`; if you want to build from source, see [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)).
+1. **Download `dgate` and put it on your `PATH`**: grab the binary for your OS/architecture from GitHub Releases (macOS arm64/x86_64, Linux arm64/amd64, Windows x86_64) and place it on your `PATH` (e.g. `~/.local/bin/dgate`; to build from source, see [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)).
 2. **Create your config file**: copy [`examples/config.example.toml`](examples/config.example.toml) to `~/.config/dgate/config.toml` (recommended: `chmod 600 ~/.config/dgate/config.toml`).
    - **Recommended**: add your Google AI Studio key (`api_key` in the file, or `GEMINI_API_KEY` in your shell) to unlock full doc and workaround reminders.
    - You can also leave it blank if you only want offline local checks.
@@ -84,3 +84,7 @@ For full config options (per-repo `[[scopes]]`, folder-level `.dgate/project.tom
 - [`docs/DESIGN.md`](docs/DESIGN.md) — Architecture, rule priority, and technical details
 - [`docs/PAIN_POINTS.md`](docs/PAIN_POINTS.md) & [`docs/SCOPE_REDUCTION.md`](docs/SCOPE_REDUCTION.md) — Why `dgate` is designed this way
 - [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) — Building from source, cross-compiling, and running tests
+
+## License
+
+MIT — see [`LICENSE`](LICENSE).

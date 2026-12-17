@@ -10,7 +10,7 @@ A quiet background guardrail for AI coding tools (**Claude Code**, **Antigravity
 
 - **AI forgets your rules mid-conversation**: After 20+ turns, AI tools often slip back into old habits—leaving non-English comments in code, stuffing unit tests inside production files, or changing behavior without updating docs. `dgate` checks the diff automatically right before the AI wraps up.
 - **AI "helpfully" breaks real-world workarounds**: Sometimes code has to look weird because of a legacy proxy, quirky API, or local environment. Add a single `// @invariant: why this must stay` comment above it, and `dgate` locks it—stopping future sessions from "cleaning it up" unless you explicitly ask to change it.
-- **Too many tools, too many popups**: Maintain **one** config file for all your AI tools and repos. When `dgate` spots a discipline issue, it talks to the AI in the background so the AI fixes it quietly—never interrupting you with technical review menus.
+- **One rules file across every tool and repo**: Maintain a single rules file for all your AI tools and repos. When `dgate` spots a discipline issue, it tells the AI directly in the background so the AI fixes it before replying to you.
 
 ## Key Features
 
@@ -20,24 +20,35 @@ A quiet background guardrail for AI coding tools (**Claude Code**, **Antigravity
   - Locks `@invariant`-marked workarounds so they can't be accidentally rewritten.
 - **Smart doc & workaround reminders (recommended — uses a free-tier API key; optional if you want local-only)**
   - Checks whether code changes contradict your repo's docs or missed a doc update.
-  - Never pops up a menu for you: it asks the AI to double-check against your conversation—silently fixing real misses, or recording a short reason and moving on if you explicitly asked for the change.
+  - Runs quietly in the background: it asks the AI to double-check against your conversation—fixing real misses automatically, or recording a short reason and moving on if you explicitly asked for the change.
   - Works with no key too: if omitted, `dgate` automatically runs local checks only.
 - **Private repos stay 100% local**
   - List sensitive or work directories under `local_only_paths`. Those repos only run local checks and never send code to any external API.
 - **Flexible per-repo & per-folder overrides**
-  - Adjust rules for specific repos in your global config (no files added to the repo), or opt into a lightweight `.dgate/project.toml` for folder-level exceptions.
+  - Adjust rules for specific repos in your global rules file (no files added to the repo), or opt into a lightweight `.dgate/project.toml` for folder-level exceptions.
 - **Built-in activity log (`dgate log`)**
   - Stored outside your repos, with no source code saved. Run `dgate log --dismissed` anytime to see when the AI overrode a warning and why.
 
 ## Quick Start
 
+**One-line install** (Linux/macOS, uses `curl` and `sha256sum`/`shasum`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/anonsaber/dgate/main/install.sh | bash
+```
+
+The installer downloads the latest release for your platform, verifies its SHA-256 checksum, puts the `dgate` binary on your `PATH` (default `~/.local/bin`), and walks you through connecting your AI tools (Antigravity, Claude Code, Codex CLI, and the global Git `pre-push` hook) plus the optional Layer 2 smart reminders—all questions are optional and it never touches your other settings. For unattended/scripted installs, set `DGATE_NONINTERACTIVE=y` and the `DGATE_INSTALL_*` / `DGATE_API_KEY` environment variables (see the header comments of [`install.sh`](install.sh)).
+
+**Manual install** (if you prefer doing it by hand):
+
 1. **Download `dgate` and put it on your `PATH`**: grab the binary for your OS/architecture from GitHub Releases (macOS arm64/x86_64, Linux arm64/amd64, Windows x86_64) and place it on your `PATH` (e.g. `~/.local/bin/dgate`; to build from source, see [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)).
-2. **Create your config file**: copy [`examples/config.example.toml`](examples/config.example.toml) to `~/.config/dgate/config.toml` (recommended: `chmod 600 ~/.config/dgate/config.toml`).
+2. **Create your rules file**: copy [`examples/config.example.toml`](examples/config.example.toml) to `~/.config/dgate/config.toml` (recommended: `chmod 600 ~/.config/dgate/config.toml`).
    - **Recommended**: add your Google AI Studio key (`api_key` in the file, or `GEMINI_API_KEY` in your shell) to unlock full doc and workaround reminders.
    - You can also leave it blank if you only want offline local checks.
 3. **Connect your AI tool** using a ready-made template from `hooks/`:
    - **Antigravity**: merge [`hooks/antigravity-hooks.json`](hooks/antigravity-hooks.json) into `~/.gemini/config/hooks.json`
    - **Claude Code**: merge [`hooks/claude-settings.json`](hooks/claude-settings.json) into `~/.claude/settings.json`
+   - **Codex CLI**: merge [`hooks/codex-hooks.json`](hooks/codex-hooks.json) into `~/.codex/hooks.json`
    - **Omnigent**: attach [`hooks/omnigent-policy.yaml`](hooks/omnigent-policy.yaml)
    - **Git (`pre-push`)**: copy [`hooks/git-pre-push.sh`](hooks/git-pre-push.sh) into your global Git hooks folder
 
@@ -58,7 +69,7 @@ dgate log --dismissed --repo .
 dgate --dismiss current --reason "intentional change"
 ```
 
-## Example Config (`~/.config/dgate/config.toml`)
+## Example Rules File (`~/.config/dgate/config.toml`)
 
 ```toml
 # Recommended: Google AI Studio key for doc & workaround reminders
@@ -76,7 +87,7 @@ userinfo = "Keep explanations plain and concise. Lead with what changes for me a
 #enabled = false
 ```
 
-For full config options (per-repo `[[scopes]]`, folder-level `.dgate/project.toml`, custom rules, and environment variables), see [`examples/config.example.toml`](examples/config.example.toml) and [`examples/project.example.toml`](examples/project.example.toml).
+For full rules file options (per-repo `[[scopes]]`, folder-level `.dgate/project.toml`, custom rules, and environment variables), see [`examples/config.example.toml`](examples/config.example.toml) and [`examples/project.example.toml`](examples/project.example.toml).
 
 ## Further Reading
 

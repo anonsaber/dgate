@@ -10,7 +10,7 @@
 
 - **AI 聊久了就忘规矩**：聊到二三十轮后，AI 常会忘了开头的约定——顺手在代码里写中文注释、把测试塞进业务文件、改完功能忘了同步文档。`dgate` 会在它交卷前自动帮它盯一眼。
 - **AI “好心改坏”特殊写法**：现实项目里总有些因为旧接口、网络或环境怪癖不得不写的“不规范代码”。在上面加一句 `// @invariant: 必须这么写的原因`，以后不管换哪个会话的 AI，动到这块代码都会被拦住，防止被顺手“优化”回标准写法。
-- **不想每个项目重复配置，也不想被弹窗打扰**：一份全局配置管所有 AI 工具和仓库。发现问题时，`dgate` 直接在后台让 AI 自己修，修完再给你看干净的结果，绝不弹出一堆技术审稿菜单让你做选择。
+- **一份全局规则管所有工具和仓库**：不用每个项目重复设置，也不用在不同 AI 工具间来回同步。发现问题时，`dgate` 直接在后台让 AI 自己修，修完再给你看干净的结果。
 
 ## 主要功能
 
@@ -20,24 +20,35 @@
   - 守住 `@invariant` 标记的特殊实现，防止被后续 AI 误改。
 - **文档与妥协防忘提醒（默认推荐配置 Key；不填也可纯本地运行）**
   - 仓库里有文档时，自动核对代码改动有没有和文档冲突、或者漏更文档；发现新引入的特殊妥协时，提醒补上 `@invariant` 注释和文档。
-  - **不会弹窗打扰你**：由 AI 对照你们刚才的聊天记录自己核对——真漏了就默默补齐，确实是你让它改的就自己写一句理由放行。
+  - **安静在后台完成**：由 AI 对照你们刚才的聊天记录自己核对——真漏了就默默补齐，确实是你让它改的就自己写一句理由放行。
   - 不配 Key 也不会报错，会自动退化为纯本地检查。
 - **私密项目绝不上传**
-  - 在配置里写上公司或敏感目录（`local_only_paths`），里面的代码只做本地检查，绝不往任何外部接口发内容。
+  - 在规则文件里写上公司或敏感目录（`local_only_paths`），里面的代码只做本地检查，绝不往任何外部接口发内容。
 - **按仓库、按目录灵活调整**
-  - 可以在全局配置里按仓库路径单独放宽规则（不往业务仓库塞任何文件）；也可以在仓库里放一份轻量的 `.dgate/project.toml` 做文件夹级例外。
+  - 可以在全局规则里按仓库路径单独放宽规则（不往业务仓库塞任何文件）；也可以在仓库里放一份轻量的 `.dgate/project.toml` 做文件夹级例外。
 - **自带审计账本（`dgate log`）**
   - 记录存在你的个人状态目录里，不污染业务仓库，也不保存源码内容。随时跑一条 `dgate log --dismissed`，就能抽查 AI 自己放行过哪些提醒、写了什么理由。
 
-## 3 步开始使用
+## 快速开始
+
+**一行命令安装**（Linux/macOS，依赖 `curl` 与 `sha256sum`/`shasum`）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/anonsaber/dgate/main/install.sh | bash
+```
+
+安装脚本会自动下载对应平台的最新版本、校验 SHA-256、把 `dgate` 装进 `PATH`（默认 `~/.local/bin`），再一步步问你要不要接入已检测到的工具（Antigravity、Claude Code、Codex CLI、Git 全局 `pre-push` 钩子）以及是否开启 Layer 2 智能提醒——每一步都可跳过，不会覆盖你的其他设置。如需无人值守安装，可设置 `DGATE_NONINTERACTIVE=y` 及 `DGATE_INSTALL_*` / `DGATE_API_KEY` 环境变量（详见 [`install.sh`](install.sh) 顶部注释）。
+
+**手动安装**（如果你更喜欢自己动手）：
 
 1. **下载 `dgate` 并放到命令目录**：从 GitHub Releases 下载对应平台的二进制文件（支持 macOS arm64/x86_64、Linux arm64/amd64、Windows x86_64），放到 `PATH` 中（例如 `~/.local/bin/dgate`；如需从源码编译，请看 [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)）。
-2. **创建配置文件**：复制 [`examples/config.example.toml`](examples/config.example.toml) 到 `~/.config/dgate/config.toml`（建议执行 `chmod 600 ~/.config/dgate/config.toml`）。
+2. **创建规则文件**：复制 [`examples/config.example.toml`](examples/config.example.toml) 到 `~/.config/dgate/config.toml`（建议执行 `chmod 600 ~/.config/dgate/config.toml`）。
    - **默认推荐**：填上 Google AI Studio 的 Key（写在文件里的 `api_key`，或设置环境变量 `GEMINI_API_KEY`），开启完整的文档与妥协防忘提醒；
    - 如果暂时不想配 Key，也可以留空，本地检查照常生效。
 3. **接进你正在用的工具**（`hooks/` 目录里已准备好现成模板）：
    - **Antigravity**：将 [`hooks/antigravity-hooks.json`](hooks/antigravity-hooks.json) 合并到 `~/.gemini/config/hooks.json`
    - **Claude Code**：将 [`hooks/claude-settings.json`](hooks/claude-settings.json) 合并到 `~/.claude/settings.json`
+   - **Codex CLI**：将 [`hooks/codex-hooks.json`](hooks/codex-hooks.json) 合并到 `~/.codex/hooks.json`
    - **Omnigent**：参考 [`hooks/omnigent-policy.yaml`](hooks/omnigent-policy.yaml) 接入
    - **Git 推送前检查**：将 [`hooks/git-pre-push.sh`](hooks/git-pre-push.sh) 放到全局 Git 钩子目录
 
@@ -58,7 +69,7 @@ dgate log --dismissed --repo .
 dgate --dismiss current --reason "这次改动是我明确要求的"
 ```
 
-## 精简配置示例（`~/.config/dgate/config.toml`）
+## 精简规则文件示例（`~/.config/dgate/config.toml`）
 
 ```toml
 # 默认推荐：填上 Google AI Studio Key 开启文档与妥协防忘提醒
@@ -76,7 +87,7 @@ userinfo = "汇报结论请说人话，先讲对我的影响和可选方案，�
 #enabled = false
 ```
 
-更多配置项（按仓库生效的 `[[scopes]]`、仓库内 `.dgate/project.toml` 文件夹规则、自定义规则及环境变量），可以直接参考 [`examples/config.example.toml`](examples/config.example.toml) 和 [`examples/project.example.toml`](examples/project.example.toml)。
+更多规则选项（按仓库生效的 `[[scopes]]`、仓库内 `.dgate/project.toml` 文件夹规则、自定义规则及环境变量），可以直接参考 [`examples/config.example.toml`](examples/config.example.toml) 和 [`examples/project.example.toml`](examples/project.example.toml)。
 
 ## 延伸阅读
 

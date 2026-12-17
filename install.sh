@@ -1,0 +1,652 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# dgate installer — download the dgate binary and wire it into your tools.
+#
+# One-line usage:
+#   curl -fsSL https://raw.githubusercontent.com/anonsaber/dgate/main/install.sh | bash
+#
+# Environment variables:
+#   DGATE_VERSION         Pin a release tag (e.g. v1.0.0); skips release lookup.
+#   DGATE_BASE_URL        Download base override (default:
+#                         https://github.com/anonsaber/dgate/releases/download).
+#                         "<base>/<version>/dgate-<os>-<arch>" and
+#                         "<base>/<version>/SHA256SUMS.txt" are fetched from it;
+#                         if the version path 404s, "<base>/dgate-<os>-<arch>"
+#                         and "<base>/SHA256SUMS.txt" are tried (flat layout).
+#   DGATE_API_URL         GitHub API base override (default: https://api.github.com)
+#   DGATE_INSTALL_DIR      Binary install directory (default: ~/.local/bin)
+#   DGATE_NONINTERACTIVE  Set to y/1 to run fully non-interactive: every
+#                         optional prompt takes its safe default (skip).
+#   DGATE_INSTALL_AGY     Antigravity hook answer override (y/n)
+#   DGATE_INSTALL_CLAUDE  Claude Code hook answer override (y/n)
+#   DGATE_INSTALL_CODEX   Codex CLI hook answer override (y/n)
+#   DGATE_INSTALL_GIT     Global Git pre-push hook answer override (y/n)
+#   DGATE_ENABLE_LAYER2   Enable Layer 2 reminders answer override (y/n)
+#   DGATE_API_KEY         Google AI Studio API key; when set, Layer 2 is
+#                         enabled with this key without prompting for it.
+
+REPO_SLUG="anonsaber/dgate"
+GITHUB_API="${DGATE_API_URL:-https://api.github.com}"
+RELEASE_BASE_URL="${DGATE_BASE_URL:-https://github.com/${REPO_SLUG}/releases/download}"
+
+log() { printf '%s\n' "$*"; }
+err() { printf 'Error: %s\n' "$*" >&2; }
+die() { err "$*"; exit 1; }
+
+# ---------------------------------------------------------------------------
+# TTY handling: allow interactive prompts even when piped (curl | bash).
+# Reads go to /dev/tty when stdin is not a TTY; if no TTY is available at
+# all, every prompt takes its safe default (skip).
+# ---------------------------------------------------------------------------
+TTY_FD=""
+if [ -t 0 ]; then
+  TTY_FD="stdin"
+elif [ -r /dev/tty ] && [ -w /dev/tty ] && (exec 3<>/dev/tty) 2>/dev/null; then
+  exec 3<>/dev/tty
+  TTY_FD="3"
+fi
+
+ask() {
+  # ask "question" -> prints the raw typed answer (may be empty)
+  local q="$1" ans=""
+  if [ -z "$TTY_FD" ]; then
+    printf '%s'
+    return
+  fi
+  printf '%s' "$q" >&2
+  if [ "$TTY_FD" = "stdin" ]; then
+    IFS= read -r ans || ans=""
+  else
+    IFS= read -r ans <&3 || ans=""
+  fi
+  printf '%s' "$ans"
+}
+
+ask_secret() {
+  # ask_secret "question" -> prints the answer without echoing it
+  local q="$1" ans=""
+  if [ -z "$TTY_FD" ]; then
+    printf '%s'
+    return
+  fi
+  printf '%s' "$q" >&2
+  if [ "$TTY_FD" = "stdin" ]; then
+    IFS= read -r -s ans || ans=""
+  else
+    IFS= read -r -s ans <&3 || ans=""
+  fi
+  printf '%s' "$ans"
+}
+
+yes_no() {
+  # yes_no <env-value> <question> -> prints y or n (empty answer = n)
+  local env_val="$1" q="$2" ans
+  if [ -n "$env_val" ]; then
+    case "$env_val" in
+      y|Y|yes|Yes|YES) printf 'y'; return 0 ;;
+      n|N|no|No|NO)    printf 'n'; return 0 ;;
+      *) die "Invalid value for the corresponding DGATE_INSTALL_* / DGATE_ENABLE_LAYER2 variable: \"$env_val\" (expected y or n)" ;;
+    esac
+  fi
+  if [ "${DGATE_NONINTERACTIVE:-}" = "y" ] || [ "${DGATE_NONINTERACTIVE:-}" = "Y" ] \
+     || [ "${DGATE_NONINTERACTIVE:-}" = "1" ]; then
+    printf 'n'
+    return 0
+  fi
+  ans="$(ask "$q")"
+  case "$ans" in
+    y|Y|yes|Yes|YES) printf 'y' ;;
+    *) printf 'n' ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
+# Platform detection
+# ---------------------------------------------------------------------------
+OS="$(uname -s)"
+ARCH="$(uname -m)"
+case "$OS" in
+  Linux)  os="linux" ;;
+  Darwin) os="darwin" ;;
+  *) die "Unsupported operating system: $OS (supported: linux, darwin)" ;;
+esac
+case "$ARCH" in
+  x86_64|amd64)   arch="amd64" ;;
+  aarch64|arm64)  arch="arm64" ;;
+  *) die "Unsupported architecture: $ARCH (supported: amd64, arm64)" ;;
+esac
+ASSET="dgate-${os}-${arch}"
+log "==> Detected platform: ${os}/${arch}"
+
+# ---------------------------------------------------------------------------
+# Version resolution: DGATE_VERSION > latest stable > latest pre-release
+# ---------------------------------------------------------------------------
+fetch_latest_release_tag() {
+  # Try the latest stable release first; fall back to the newest release
+  # (which may be a pre-release) when no stable release exists yet.
+  local tag
+  tag="$(curl -fsSL -H 'Accept: application/vnd.github+json' \
+    "${GITHUB_API}/repos/${REPO_SLUG}/releases/latest" 2>/dev/null \
+    | extract_tag_single)" || tag=""
+  if [ -n "$tag" ]; then
+    printf '%s' "$tag"
+    return 0
+  fi
+  printf '%s\n' "==> No stable release found; falling back to the latest pre-release" >&2
+  tag="$(curl -fsSL -H 'Accept: application/vnd.github+json' \
+    "${GITHUB_API}/repos/${REPO_SLUG}/releases?per_page=1" 2>/dev/null \
+    | extract_tag_first)" || tag=""
+  if [ -n "$tag" ]; then
+    printf '%s' "$tag"
+  fi
+}
+
+extract_tag_single() {
+  # {"tag_name": "v1.0.0"} -> v1.0.0
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import json,sys
+try:
+    d = json.load(sys.stdin)
+    t = d.get("tag_name", "") if isinstance(d, dict) else ""
+except Exception:
+    t = ""
+print(t if t else "")' 2>/dev/null
+  elif command -v jq >/dev/null 2>&1; then
+    jq -r '.tag_name // empty' 2>/dev/null
+  else
+    sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1
+  fi
+}
+
+extract_tag_first() {
+  # [{"tag_name": "v1.0.0-rc.1"}] -> v1.0.0-rc.1
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import json,sys
+try:
+    d = json.load(sys.stdin)
+    t = d[0].get("tag_name", "") if isinstance(d, list) and d else ""
+except Exception:
+    t = ""
+print(t if t else "")' 2>/dev/null
+  elif command -v jq >/dev/null 2>&1; then
+    jq -r '.[0].tag_name // empty' 2>/dev/null
+  else
+    sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1
+  fi
+}
+
+VERSION="${DGATE_VERSION:-}"
+if [ -z "$VERSION" ]; then
+  log "==> Resolving latest release from GitHub"
+  VERSION="$(fetch_latest_release_tag || true)"
+fi
+if [ -z "$VERSION" ]; then
+  err "Could not resolve the latest ${REPO_SLUG} release."
+  err "This may be a network problem or GitHub API rate limiting."
+  err "Pin a version manually and retry, for example:"
+  err "  DGATE_VERSION=v1.0.0 bash install.sh"
+  exit 1
+fi
+case "$VERSION" in
+  *-*) log "==> Installing dgate ${VERSION} (pre-release)" ;;
+  *)   log "==> Installing dgate ${VERSION}" ;;
+esac
+
+# ---------------------------------------------------------------------------
+# Download and verify
+# ---------------------------------------------------------------------------
+DOWNLOAD_DIR="$(mktemp -d)"
+trap 'rm -rf "$DOWNLOAD_DIR"' EXIT
+
+curl_download() {
+  # curl_download <output-file> <url> ; dies with a clear message on failure
+  local out="$1" url="$2"
+  if ! curl -fsSL -o "$out" "$url"; then
+    die "Failed to download ${url} (check your network, or pin DGATE_VERSION)"
+  fi
+}
+
+if ! curl -fsSL -o "${DOWNLOAD_DIR}/${ASSET}" "${RELEASE_BASE_URL}/${VERSION}/${ASSET}" 2>/dev/null; then
+  # Flat layout (used by DGATE_BASE_URL test servers): assets at the root.
+  log "==> Trying flat download layout at ${RELEASE_BASE_URL}"
+  curl_download "${DOWNLOAD_DIR}/${ASSET}" "${RELEASE_BASE_URL}/${ASSET}"
+fi
+if ! curl -fsSL -o "${DOWNLOAD_DIR}/SHA256SUMS.txt" "${RELEASE_BASE_URL}/${VERSION}/SHA256SUMS.txt" 2>/dev/null; then
+  curl_download "${DOWNLOAD_DIR}/SHA256SUMS.txt" "${RELEASE_BASE_URL}/SHA256SUMS.txt"
+fi
+
+expected_hash="$(awk -v a="$ASSET" '$2 == a {print $1; exit}' "${DOWNLOAD_DIR}/SHA256SUMS.txt")"
+if [ -z "$expected_hash" ]; then
+  die "No SHA256 entry found for ${ASSET} in SHA256SUMS.txt; aborting"
+fi
+if command -v sha256sum >/dev/null 2>&1; then
+  actual_hash="$(sha256sum "${DOWNLOAD_DIR}/${ASSET}" | awk '{print $1}')"
+elif command -v shasum >/dev/null 2>&1; then
+  actual_hash="$(shasum -a 256 "${DOWNLOAD_DIR}/${ASSET}" | awk '{print $1}')"
+else
+  die "Neither sha256sum nor shasum is available; cannot verify the download"
+fi
+if [ "$actual_hash" != "$expected_hash" ]; then
+  die "SHA256 mismatch for ${ASSET}: expected ${expected_hash}, got ${actual_hash}; aborting before install"
+fi
+log "==> SHA256 verified OK (${actual_hash})"
+
+# ---------------------------------------------------------------------------
+# Install the binary
+# ---------------------------------------------------------------------------
+INSTALL_DIR="${DGATE_INSTALL_DIR:-$HOME/.local/bin}"
+mkdir -p "$INSTALL_DIR"
+mv "${DOWNLOAD_DIR}/${ASSET}" "${INSTALL_DIR}/dgate"
+chmod 755 "${INSTALL_DIR}/dgate"
+log "==> Installed dgate to ${INSTALL_DIR}/dgate"
+
+case ":$PATH:" in
+  *":${INSTALL_DIR}:"*) : ;;
+  *)
+    err ""
+    err "NOTE: ${INSTALL_DIR} is not in your PATH. Add it to your shell profile, e.g.:"
+    err "  echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.bashrc"
+    ;;
+esac
+
+# ---------------------------------------------------------------------------
+# JSON merge helpers (python3 preferred, jq fallback; never clobber on failure)
+# ---------------------------------------------------------------------------
+HAS_PYTHON3=0
+HAS_JQ=0
+command -v python3 >/dev/null 2>&1 && HAS_PYTHON3=1
+command -v jq >/dev/null 2>&1 && HAS_JQ=1
+
+json_validate() {
+  local f="$1"
+  if [ "$HAS_PYTHON3" -eq 1 ]; then
+    python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$f" >/dev/null 2>&1
+  elif [ "$HAS_JQ" -eq 1 ]; then
+    jq -e . "$f" >/dev/null 2>&1
+  else
+    return 1
+  fi
+}
+
+merge_json_hooks() {
+  # merge_json_hooks <file> <mode>  (mode: antigravity | claude | codex)
+  # Idempotent merge of the dgate hooks; creates a .bak of an existing file
+  # and writes atomically (tmp + mv). Never modifies the file on any failure.
+  local file="$1" mode="$2" tmp
+  if [ "$HAS_PYTHON3" -eq 0 ] && [ "$HAS_JQ" -eq 0 ]; then
+    err ""
+    err "Neither python3 nor jq is available; cannot merge JSON config automatically."
+    err "Please merge the dgate hooks into ${file} manually:"
+    case "$mode" in
+      antigravity) err "  template: https://github.com/${REPO_SLUG}/blob/main/hooks/antigravity-hooks.json" ;;
+      claude)     err "  template: https://github.com/${REPO_SLUG}/blob/main/hooks/claude-settings.json" ;;
+      codex)      err "  template: https://github.com/${REPO_SLUG}/blob/main/hooks/codex-hooks.json" ;;
+    esac
+    return 1
+  fi
+  if [ -f "$file" ]; then
+    if ! json_validate "$file"; then
+      err ""
+      err "Existing ${file} is not valid JSON; leaving it untouched."
+      err "Fix or remove it manually, then re-run the installer."
+      return 1
+    fi
+  fi
+  tmp="$(mktemp)"
+  if [ "$HAS_PYTHON3" -eq 1 ]; then
+    if ! MERGE_MODE="$mode" python3 - "$file" "$tmp" <<'PYEOF'; then
+import json, os, sys
+
+src, dst, mode = sys.argv[1], sys.argv[2], os.environ["MERGE_MODE"]
+try:
+    with open(src) as f:
+        data = json.load(f)
+except FileNotFoundError:
+    data = {}
+
+def has_command(entries, command):
+    return any(isinstance(e, dict) and e.get("command") == command for e in entries)
+
+def fail(msg):
+    print(msg, file=sys.stderr)
+    sys.exit(1)
+
+if mode == "antigravity":
+    block = data.setdefault("dgate", {})
+    if not isinstance(block, dict):
+        fail(f'Refusing to merge: top-level "dgate" in {src} is not an object')
+    for event in ("SessionStart", "Stop"):
+        entries = block.setdefault(event, [])
+        if not isinstance(entries, list):
+            fail(f'Refusing to merge: "dgate.{event}" in {src} is not a list')
+        if not has_command(entries, "dgate hook agy"):
+            entries.append({"type": "command", "command": "dgate hook agy"})
+else:  # claude / codex
+    hooks = data.setdefault("hooks", {})
+    if not isinstance(hooks, dict):
+        fail(f'Refusing to merge: top-level "hooks" in {src} is not an object')
+    for event, command in (("SessionStart", "dgate context"), ("Stop", "dgate")):
+        entries = hooks.setdefault(event, [])
+        if not isinstance(entries, list):
+            fail(f'Refusing to merge: "hooks.{event}" in {src} is not a list')
+        if any(isinstance(m, dict) and isinstance(m.get("hooks"), list)
+               and has_command(m["hooks"], command) for m in entries):
+            continue
+        entries.append({"hooks": [{"type": "command", "command": command}]})
+
+with open(dst, "w") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+PYEOF
+      rm -f "$tmp"
+      err "Failed to merge dgate hooks into ${file}; leaving it untouched."
+      return 1
+    fi
+  else
+    # jq fallback
+    local jq_in_cmd
+    if [ -f "$file" ]; then
+      jq_in_cmd=(cat "$file")
+    else
+      jq_in_cmd=(printf '{}')
+    fi
+    if [ "$mode" = "antigravity" ]; then
+      if ! "${jq_in_cmd[@]}" | jq '
+        .dgate = (.dgate // {})
+        | .dgate.SessionStart = ((.dgate.SessionStart // [])
+            + (if ((.dgate.SessionStart // []) | map(select(.command? == "dgate hook agy")) | length) == 0
+               then [{"type": "command", "command": "dgate hook agy"}] else [] end))
+        | .dgate.Stop = ((.dgate.Stop // [])
+            + (if ((.dgate.Stop // []) | map(select(.command? == "dgate hook agy")) | length) == 0
+               then [{"type": "command", "command": "dgate hook agy"}] else [] end))
+      ' >"$tmp" 2>/dev/null; then
+        rm -f "$tmp"
+        err "Failed to merge dgate hooks into ${file} (jq); leaving it untouched."
+        return 1
+      fi
+    else
+      if ! "${jq_in_cmd[@]}" | jq '
+        .hooks = (.hooks // {})
+        | .hooks.SessionStart = ((.hooks.SessionStart // [])
+            + (if ((.hooks.SessionStart // []) | map(.hooks? // [] | map(select(.command? == "dgate context")) | length) | add // 0) == 0
+               then [{"hooks": [{"type": "command", "command": "dgate context"}]}] else [] end))
+        | .hooks.Stop = ((.hooks.Stop // [])
+            + (if ((.hooks.Stop // []) | map(.hooks? // [] | map(select(.command? == "dgate")) | length) | add // 0) == 0
+               then [{"hooks": [{"type": "command", "command": "dgate"}]}] else [] end))
+      ' >"$tmp" 2>/dev/null; then
+        rm -f "$tmp"
+        err "Failed to merge dgate hooks into ${file} (jq); leaving it untouched."
+        return 1
+      fi
+    fi
+  fi
+  if [ -f "$file" ]; then
+    cp -p "$file" "${file}.bak"
+    log "==> Backed up ${file} to ${file}.bak"
+  fi
+  mv "$tmp" "$file"
+  log "==> Updated ${file}"
+}
+
+# ---------------------------------------------------------------------------
+# Git pre-push hook installation
+# ---------------------------------------------------------------------------
+expand_tilde() {
+  case "$1" in
+    "~")     printf '%s' "$HOME" ;;
+    "~/"*)   printf '%s/%s' "$HOME" "${1#~/}" ;;
+    *)       printf '%s' "$1" ;;
+  esac
+}
+
+install_git_hook() {
+  local hooks_path hooks_dir hook_src
+  hooks_path="$(git config --global --get core.hooksPath || true)"
+  if [ -n "$hooks_path" ]; then
+    hooks_dir="$(expand_tilde "$hooks_path")"
+    log "==> Respecting existing core.hooksPath: ${hooks_path}"
+  else
+    hooks_dir="$HOME/.git-hooks"
+    mkdir -p "$hooks_dir"
+    git config --global core.hooksPath "$hooks_dir"
+    log "==> Set git core.hooksPath to ${hooks_dir}"
+  fi
+  mkdir -p "$hooks_dir"
+  if [ -f "${hooks_dir}/pre-push" ] && ! grep -q dgate "${hooks_dir}/pre-push" 2>/dev/null; then
+    mv "${hooks_dir}/pre-push" "${hooks_dir}/pre-push.dgate-orig"
+    log "==> Preserved existing pre-push as ${hooks_dir}/pre-push.dgate-orig"
+  fi
+  hook_src="$(cd "$(dirname "$0")" 2>/dev/null && pwd)/hooks/git-pre-push.sh"
+  if [ ! -f "$hook_src" ]; then
+    hook_src="$(cd "$(dirname "$0")" && pwd)/git-pre-push.sh"
+  fi
+  if [ -f "$hook_src" ]; then
+    cp "$hook_src" "${hooks_dir}/pre-push"
+  else
+    # Piped execution has no repo checkout at hand: write the hook inline.
+    cat >"${hooks_dir}/pre-push" <<'PREPUSH'
+#!/usr/bin/env bash
+set -euo pipefail
+
+# dgate Git pre-push hook. Installed by install.sh.
+# Chain order:
+#   1. Preserved previous global hook (pre-push.dgate-orig), if present
+#   2. The repository's own pre-push hook, unless it is this file
+#   3. dgate itself
+
+export PATH="$HOME/.local/bin:$PATH"
+
+UPSTREAM="$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)"
+
+# Buffer stdin once so every chained hook can read the full ref list.
+STDIN_BUFFER=""
+if [ ! -t 0 ]; then
+  STDIN_BUFFER="$(cat)"
+fi
+
+replay_stdin() {
+  # Replay the buffered ref lines with a trailing newline so `while read`
+  # loops in chained hooks receive every line.
+  if [ -n "$STDIN_BUFFER" ]; then
+    printf '%s\n' "$STDIN_BUFFER"
+  fi
+}
+
+run_hook() {
+  # Run an executable hook with the buffered stdin; absent hooks are skipped.
+  local hook="$1"
+  shift
+  [ -x "$hook" ] || return 0
+  replay_stdin | "$hook" "$@"
+}
+
+HOOK_DIR="$(cd "$(dirname "$0")" && pwd -P)"
+
+# 1. Preserved previous global hook, if any.
+if [ -x "${HOOK_DIR}/pre-push.dgate-orig" ]; then
+  run_hook "${HOOK_DIR}/pre-push.dgate-orig" "$@" || exit $?
+fi
+
+# 2. Repository-local pre-push hook (skip if it resolves to this very file).
+GIT_COMMON_DIR="$(git rev-parse --git-common-dir 2>/dev/null || true)"
+if [ -n "$GIT_COMMON_DIR" ] && [ -x "${GIT_COMMON_DIR}/hooks/pre-push" ]; then
+  REPO_HOOK_DIR="$(cd "${GIT_COMMON_DIR}/hooks" && pwd -P)"
+  if [ "${HOOK_DIR}/$(basename "$0")" != "${REPO_HOOK_DIR}/pre-push" ]; then
+    run_hook "${GIT_COMMON_DIR}/hooks/pre-push" "$@" || exit $?
+  fi
+fi
+
+# 3. Finally run dgate.
+if [ -n "$UPSTREAM" ]; then
+  exec dgate --range "${UPSTREAM}..HEAD"
+elif git rev-parse --verify -q HEAD~1 >/dev/null 2>&1; then
+  exec dgate --range "HEAD~1..HEAD"
+else
+  exec dgate
+fi
+PREPUSH
+  fi
+  chmod 755 "${hooks_dir}/pre-push"
+  log "==> Installed dgate pre-push hook to ${hooks_dir}/pre-push"
+}
+
+# ---------------------------------------------------------------------------
+# config.toml (Layer 2) helpers
+# ---------------------------------------------------------------------------
+CONFIG_DIR="$HOME/.config/dgate"
+CONFIG_FILE="${CONFIG_DIR}/config.toml"
+
+toml_escape() {
+  # Minimal TOML basic-string escaping.
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  printf '%s' "$s"
+}
+
+top_level_api_key_lineno() {
+  # Line number of the active top-level api_key entry, or nothing.
+  [ -f "$1" ] || return 0
+  awk '/^[[:space:]]*\[/ { intable = 1 }
+       !intable && /^[[:space:]]*api_key[[:space:]]*=/ { print NR; exit }' "$1"
+}
+
+write_config() {
+  # write_config <api-key>  (empty key = Layer 1 only)
+  local key="$1" lineno tmp
+  mkdir -p "$CONFIG_DIR"
+  chmod 700 "$CONFIG_DIR"
+  if [ ! -f "$CONFIG_FILE" ]; then
+    {
+      printf '# dgate rules file (~/.config/dgate/config.toml)\n'
+      printf '# All options: https://github.com/%s/blob/main/examples/config.example.toml\n' "$REPO_SLUG"
+      if [ -n "$key" ]; then
+        printf 'api_key = "%s"\n' "$(toml_escape "$key")"
+      else
+        printf '# api_key = ""\n'
+      fi
+    } >"$CONFIG_FILE"
+    chmod 600 "$CONFIG_FILE"
+    log "==> Created rules file: ${CONFIG_FILE}"
+    return 0
+  fi
+  if [ -n "$key" ]; then
+    cp -p "$CONFIG_FILE" "${CONFIG_FILE}.bak"
+    log "==> Backed up rules file to ${CONFIG_FILE}.bak"
+    lineno="$(top_level_api_key_lineno "$CONFIG_FILE")"
+    if [ -n "$lineno" ]; then
+      tmp="$(mktemp)"
+      NEW_LINE="api_key = \"$(toml_escape "$key")\"" \
+        awk -v n="$lineno" 'NR == n { print ENVIRON["NEW_LINE"]; next } { print }' "$CONFIG_FILE" >"$tmp"
+      mv "$tmp" "$CONFIG_FILE"
+    else
+      # Insert at the very top so it stays before any [table] header.
+      tmp="$(mktemp)"
+      printf 'api_key = "%s"\n' "$(toml_escape "$key")" >"$tmp"
+      cat "$CONFIG_FILE" >>"$tmp"
+      mv "$tmp" "$CONFIG_FILE"
+    fi
+    chmod 600 "$CONFIG_FILE"
+    log "==> Updated api_key in rules file: ${CONFIG_FILE}"
+  else
+    chmod 600 "$CONFIG_FILE"
+    log "==> Kept existing rules file: ${CONFIG_FILE} (Layer 1 local-only)"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Tool detection and prompts
+# ---------------------------------------------------------------------------
+AGY_DETECTED=0
+[ -d "$HOME/.gemini" ] && AGY_DETECTED=1
+[ "$AGY_DETECTED" -eq 0 ] && command -v agy >/dev/null 2>&1 && AGY_DETECTED=1
+
+CLAUDE_DETECTED=0
+[ -d "$HOME/.claude" ] && CLAUDE_DETECTED=1
+[ "$CLAUDE_DETECTED" -eq 0 ] && command -v claude >/dev/null 2>&1 && CLAUDE_DETECTED=1
+
+CODEX_HOME_DIR="${CODEX_HOME:-$HOME/.codex}"
+CODEX_DETECTED=0
+[ -d "$CODEX_HOME_DIR" ] && CODEX_DETECTED=1
+[ "$CODEX_DETECTED" -eq 0 ] && command -v codex >/dev/null 2>&1 && CODEX_DETECTED=1
+
+GIT_DETECTED=0
+command -v git >/dev/null 2>&1 && GIT_DETECTED=1
+
+log ""
+log "==> Detected tools:"
+[ "$AGY_DETECTED" -eq 1 ]   && log "    - Antigravity (~/.gemini)"
+[ "$CLAUDE_DETECTED" -eq 1 ] && log "    - Claude Code (~/.claude)"
+[ "$CODEX_DETECTED" -eq 1 ] && log "    - Codex CLI (${CODEX_HOME_DIR})"
+[ "$GIT_DETECTED" -eq 1 ]   && log "    - Git"
+if [ $((AGY_DETECTED + CLAUDE_DETECTED + CODEX_DETECTED + GIT_DETECTED)) -eq 0 ]; then
+  log "    (none of Antigravity / Claude Code / Codex CLI / Git detected)"
+fi
+
+log ""
+if [ "${DGATE_NONINTERACTIVE:-}" = "y" ] || [ "${DGATE_NONINTERACTIVE:-}" = "Y" ] \
+   || [ "${DGATE_NONINTERACTIVE:-}" = "1" ]; then
+  log "==> DGATE_NONINTERACTIVE is set: using safe defaults for every prompt"
+fi
+
+if [ "$AGY_DETECTED" -eq 1 ]; then
+  if [ "$(yes_no "${DGATE_INSTALL_AGY:-}" "Install the Antigravity hook? [y/N] ")" = "y" ]; then
+    mkdir -p "$HOME/.gemini/config"
+    merge_json_hooks "$HOME/.gemini/config/hooks.json" antigravity || true
+  else
+    log "==> Skipped Antigravity hook"
+  fi
+fi
+
+if [ "$CLAUDE_DETECTED" -eq 1 ]; then
+  if [ "$(yes_no "${DGATE_INSTALL_CLAUDE:-}" "Install the Claude Code hook? [y/N] ")" = "y" ]; then
+    mkdir -p "$HOME/.claude"
+    merge_json_hooks "$HOME/.claude/settings.json" claude || true
+  else
+    log "==> Skipped Claude Code hook"
+  fi
+fi
+
+if [ "$CODEX_DETECTED" -eq 1 ]; then
+  if [ "$(yes_no "${DGATE_INSTALL_CODEX:-}" "Install the Codex CLI hook? [y/N] ")" = "y" ]; then
+    mkdir -p "$CODEX_HOME_DIR"
+    merge_json_hooks "${CODEX_HOME_DIR}/hooks.json" codex || true
+    log "==> Note: inside a Codex session you may need to run /hooks to trust the"
+    log "    new hook, and set [features] codex_hooks = true in"
+    log "    ${CODEX_HOME_DIR}/config.toml if hook support is disabled."
+  else
+    log "==> Skipped Codex CLI hook"
+  fi
+fi
+
+if [ "$GIT_DETECTED" -eq 1 ]; then
+  if [ "$(yes_no "${DGATE_INSTALL_GIT:-}" "Install the global Git pre-push hook? [y/N] ")" = "y" ]; then
+    install_git_hook || true
+  else
+    log "==> Skipped Git pre-push hook"
+  fi
+fi
+
+if [ -n "${DGATE_API_KEY:-}" ] \
+   || [ "$(yes_no "${DGATE_ENABLE_LAYER2:-}" "Enable Layer 2 doc & workaround reminders? (needs a free Google AI Studio API key) [y/N] ")" = "y" ]; then
+  API_KEY="${DGATE_API_KEY:-}"
+  if [ -z "$API_KEY" ] && [ -n "$TTY_FD" ]; then
+    API_KEY="$(ask_secret "Enter your Google AI Studio API key (input hidden, Enter to skip): ")"
+    printf '\n' >&2
+  fi
+  write_config "$API_KEY"
+else
+  write_config ""
+fi
+
+log ""
+log "==> Installation complete!"
+log ""
+log "    Next steps:"
+log "      dgate --dry-run           Preview what would be checked (offline)"
+log "      dgate                     Check the current repository"
+log "      dgate log                 Show recent check results"
+log "      dgate log --dismissed     Review why reminders were dismissed"
+log ""
+log "    Docs: https://github.com/${REPO_SLUG}#readme"

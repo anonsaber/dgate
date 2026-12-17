@@ -1,8 +1,6 @@
 package dgate
 
 import (
-	"encoding/json"
-	"os"
 	"strings"
 )
 
@@ -20,12 +18,12 @@ type noulQuestion struct {
 }
 
 type userRuleSpec struct {
-	Enabled          *bool  `json:"enabled"`
-	Mode             string `json:"mode"`
-	Instructions     string `json:"instructions"`
-	TrueDescription  string `json:"true_description"`
-	FalseDescription string `json:"false_description"`
-	Hint             string `json:"hint"`
+	Enabled          *bool  `toml:"enabled"`
+	Mode             string `toml:"mode"`
+	Instructions     string `toml:"instructions"`
+	TrueDescription  string `toml:"true_description"`
+	FalseDescription string `toml:"false_description"`
+	Hint             string `toml:"hint"`
 }
 
 var defaultRuleHints = map[string]string{
@@ -37,21 +35,6 @@ var defaultRuleHints = map[string]string{
 	"undocumented_workaround_or_deviation": "Document intentional non-best-practice workarounds with both an explicit English rationale comment in code and a matching entry in repository docs.",
 	"doc_or_spec_contradiction":            "Align the implementation with the explicit requirements or constants in the repository docs.",
 	"doc_drift_needs_update":               "Update the corresponding repository documentation for changed behavior, flags, or architecture.",
-}
-
-func loadUserRules(rulesPath string) map[string]userRuleSpec {
-	if rulesPath == "" {
-		return nil
-	}
-	raw, err := os.ReadFile(rulesPath)
-	if err != nil {
-		return nil
-	}
-	var parsed map[string]userRuleSpec
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil
-	}
-	return parsed
 }
 
 func buildQuestions(mode string, userRules map[string]userRuleSpec) (map[string]noulQuestion, map[string]string) {

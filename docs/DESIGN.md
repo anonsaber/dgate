@@ -14,8 +14,8 @@ Common workarounds break down in daily multi-repo workflows:
 
 ## 2. Core Design Choices
 
-### 2.1 Standalone Zero-Dependency Go Binary
-`dgate` is written in pure Go (standard library only: `net/http`, `encoding/json`, `os/exec`, `crypto/sha256`, `flag`) with zero third-party dependencies. It compiles to a ~5 MB static single binary for macOS, Linux, and Windows (`make cross`) with <5 ms cold startup—ideal for high-frequency global Agent `Stop` hooks across **Claude Code**, **Antigravity (`agy`)**, **Codex CLI**, **Omnigent**, and **Git `pre-push`** without requiring Python or per-repo config.
+### 2.1 Standalone Go Binary with a Single TOML Dependency
+`dgate` is written in pure Go (standard library: `net/http`, `encoding/json`, `os/exec`, `crypto/sha256`, `flag`) plus a single zero-transitive-dependency TOML parser (`github.com/BurntSushi/toml`) for the unified `config.toml`. It compiles to a ~5 MB static single binary (`CGO_ENABLED=0`, `make cross`) for macOS, Linux, and Windows with <5 ms cold startup—ideal for high-frequency global Agent `Stop` hooks across **Claude Code**, **Antigravity (`agy`)**, **Codex CLI**, **Omnigent**, and **Git `pre-push`** without requiring Python or per-repo config.
 
 ### 2.2 Why `gemini-decision-2` (`POST /v1beta/decisions`)
 Instead of asking a generative LLM to write prose review comments and then trying to parse them:
@@ -38,7 +38,7 @@ Hooks typically run without an interactive TTY, so `dgate` never blocks on `stdi
 | Probability Band | Status | Exit Code | Behavior |
 | --- | --- | --- | --- |
 | `< 0.45` (`DGATE_ASK_THRESHOLD`) | `pass` | `0` | Silent pass; cached in `.git/.dgate_cache.json`. |
-| `0.45 ~ 0.75` (borderline) | `ask_user` | `2` | Emits `[dgate] NEEDS_USER_DECISION` telling the Agent **not** to blindly rewrite code, and instead offer interactive choices to the user: (1) Fix, (2) Allow once via `dgate --allow <diff_hash>`, (3) Adjust/disable rule in `~/.config/dgate/rules.json`. |
+| `0.45 ~ 0.75` (borderline) | `ask_user` | `2` | Emits `[dgate] NEEDS_USER_DECISION` telling the Agent **not** to blindly rewrite code, and instead offer interactive choices to the user: (1) Fix, (2) Allow once via `dgate --allow <diff_hash>`, (3) Adjust/disable rule in `~/.config/dgate/config.toml`. |
 | `>= 0.75` (`DGATE_THRESHOLD`) | `block` | `2` | Emits `[dgate] BLOCKED` with rule hints and inspected files so the Agent fixes directly without interrupting the user. |
 
 ### 2.5 Anti-Loop, Anti-Nag, and Fail-Open Safeguards
@@ -54,5 +54,5 @@ Hooks typically run without an interactive TTY, so `dgate` never blocks on `stdi
 - `non_english_code_or_comments`: enforces English identifiers, comments, and docstrings in source files while explicitly allowing localized Markdown docs, UI copy, and i18n adapters.
 - `undocumented_workaround_or_deviation`: detects intentional deviations from standard best practices or environment-constrained workarounds and requires **both** an explicit English rationale comment in code **and** a recorded entry in repository docs. Once both are present, future audits (including `high_severity_logic_or_safety_bug`) recognize the deviation as an accepted constraint rather than repeatedly flagging it.
 - **Automatic lint reminder (`--lint-reminder` / `DGATE_LINT_REMINDER`)**: whenever source code files are modified, `dgate` inspects changed file extensions and emits a zero-cost, stack-specific lint reminder (e.g., `cargo clippy`, `golangci-lint`/`go vet`, `ruff check`, `npm run lint`, `clang-tidy`, `shellcheck`) without blocking or adding API tokens.
-- **Concise user profile (`~/.config/dgate/userinfo.md` + `dgate context`)**: `dgate context` (wired to `SessionStart`) injects the user's background and communication style (e.g., vibe coding, plain-language conclusions) upfront with 0 API calls, and `NEEDS_USER_DECISION` forwards it so borderline options are explained in plain language. To prevent prompt bloat, `dgate` enforces a **hard 512 non-whitespace character limit** (exit `2` if exceeded).
-- `~/.config/dgate/rules.json`: allows adding custom cross-repo rules or disabling built-in rules (`"enabled": false`) without modifying any project repository.
+- **Concise user profile (`config.toml` `userinfo` + `dgate context`)**: `dgate context` (wired to `SessionStart`) injects the user's background and communication style (e.g., vibe coding, plain-language conclusions) upfront with 0 API calls, and `NEEDS_USER_DECISION` forwards it so borderline options are explained in plain language. To prevent prompt bloat, `dgate` enforces a **hard 512 non-whitespace character limit** (exit `2` if exceeded).
+- `~/.config/dgate/config.toml`: a single unified TOML config file for global preferences. Optional top-level settings (`model`, `endpoint`, `threshold`, `ask_threshold`, `max_tokens`, `max_retries`, `timeout`, `lint_reminder`, `userinfo`) and `[rules.<name>]` tables allow adding custom cross-repo rules or disabling built-in rules (`enabled = false`) without modifying any project repository. Resolution order is strictly `CLI flag > environment variable > config.toml > built-in default`, so an explicit zero value in `config.toml` (e.g. `lint_reminder = false`) still overrides the default.

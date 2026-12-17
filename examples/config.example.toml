@@ -1,0 +1,56 @@
+# dgate configuration (~/.config/dgate/config.toml)
+#
+# Copy this file to ~/.config/dgate/config.toml and uncomment what you need.
+# Every setting is optional; unset keys fall back to built-in defaults.
+#
+# Precedence (highest wins): CLI flag > environment variable > this file > built-in default.
+# For example: --threshold beats DGATE_THRESHOLD, which beats `threshold` here,
+# which beats the built-in default 0.75.
+
+# Decision model name (env: DGATE_MODEL)
+#model = "gemini-decision-2"
+
+# Decisions API endpoint URL (env: DGATE_ENDPOINT)
+#endpoint = "https://generativelanguage.googleapis.com/v1beta/decisions"
+
+# High-confidence direct-block threshold in [0, 1] (env: DGATE_THRESHOLD)
+#threshold = 0.75
+
+# Borderline ask-user threshold in [0, 1] (env: DGATE_ASK_THRESHOLD)
+#ask_threshold = 0.45
+
+# Estimated input token budget per request (env: DGATE_MAX_TOKENS)
+#max_tokens = 37500
+
+# Max consecutive blocks for the same diff before the anti-loop pass (env: DGATE_MAX_RETRIES)
+#max_retries = 2
+
+# HTTP timeout in seconds (env: DGATE_TIMEOUT)
+#timeout = 15.0
+
+# Emit a stack-specific lint reminder when source code changed (env: DGATE_LINT_REMINDER)
+#lint_reminder = true
+
+# User profile and communication style, injected via `dgate context` on SessionStart
+# and forwarded to the agent on NEEDS_USER_DECISION.
+# Hard limit: 512 non-whitespace characters (exceeding it exits 2 and blocks).
+userinfo = """
+I am primarily a vibe-coding user without much programming background.
+Report conclusions in plain, everyday language and lead with the practical
+impact and concrete options (what changes for me, pros/cons, and your
+recommended pick). Handle implementation details directly in code; only
+explain underlying mechanics when I ask.
+"""
+
+# Cross-repository personal preference rules.
+# Add a custom rule, or toggle a built-in one with `enabled = false`.
+[rules.prefer_real_e2e_over_mocks]
+mode = "all"
+instructions = "Does the GIT DIFF replace or bypass real end-to-end verification with brittle mocks or stubs?"
+true_description = "Tests mock out core integration paths instead of exercising real end-to-end behavior."
+false_description = "Tests exercise real end-to-end flows or only mock unavoidable external network boundaries."
+hint = "Prefer real end-to-end verification over brittle mocks for core integration paths."
+
+# Disable a built-in rule (example):
+#[rules.inline_or_low_value_tests]
+#enabled = false

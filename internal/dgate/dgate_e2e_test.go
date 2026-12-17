@@ -120,9 +120,28 @@ func initTempGitRepo(t *testing.T, withDocs bool) string {
 	return root
 }
 
+// isolateConfig points the config file at a nonexistent path so tests never
+// read the host user's real ~/.config/dgate/config.toml.
+func isolateConfig(t *testing.T) {
+	t.Helper()
+	t.Setenv("DGATE_CONFIG_FILE", filepath.Join(t.TempDir(), "nonexistent.toml"))
+}
+
+// writeConfig creates a TOML config file and points DGATE_CONFIG_FILE at it.
+func writeConfig(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	t.Setenv("DGATE_CONFIG_FILE", path)
+	return path
+}
+
 func TestDgateEndToEnd(t *testing.T) {
 	mock := newMockDecisionsServer()
 	defer mock.server.Close()
+	isolateConfig(t)
 	t.Setenv("GEMINI_API_KEY", "test-key-go")
 
 	t.Run("with_docs sends doc questions and caches pass", func(t *testing.T) {
@@ -243,24 +262,24 @@ func TestDgateEndToEnd(t *testing.T) {
 		}
 	})
 
-	t.Run("custom rules override and dry-run token budget", func(t *testing.T) {
+	t.Run("config.toml rules override, disable, and dry-run token budget", func(t *testing.T) {
 		mock.reset("pass")
 		repo := initTempGitRepo(t, true)
 
-		rulesPath := filepath.Join(repo, "custom_rules.json")
-		_ = os.WriteFile(rulesPath, []byte(`{
-			"contract_or_api_break": {"enabled": false},
-			"my_custom_rule": {
-				"mode": "all",
-				"instructions": "Does the diff add debug prints?",
-				"true_description": "Contains leftover debug prints.",
-				"false_description": "Clean code.",
-				"hint": "Remove debug prints."
-			}
-		}`), 0o644)
+		writeConfig(t, `
+[rules.contract_or_api_break]
+enabled = false
+
+[rules.my_custom_rule]
+mode = "all"
+instructions = "Does the diff add debug prints?"
+true_description = "Contains leftover debug prints."
+false_description = "Clean code."
+hint = "Remove debug prints."
+`)
 
 		var out, errBuf bytes.Buffer
-		rc := Run([]string{"--repo", repo, "--endpoint", mock.server.URL, "--rules", rulesPath, "--json"}, &out, &errBuf)
+		rc := Run([]string{"--repo", repo, "--endpoint", mock.server.URL, "--json"}, &out, &errBuf)
 		if rc != 0 {
 			t.Fatalf("expected exit 0, got %d", rc)
 		}
@@ -286,22 +305,80 @@ func TestDgateEndToEnd(t *testing.T) {
 			t.Fatalf("token budget exceeded: %d", rep.EstimatedInputTokens)
 		}
 	})
-	t.Run("userinfo.md context injection, 512-char hard limit, and ask_user forwarding", func(t *testing.T) {
-		tmp := t.TempDir()
-		okProfile := filepath.Join(tmp, "userinfo_ok.md")
-		_ = os.WriteFile(okProfile, []byte("我是 vibe coding 用户，没有太多编程背景，汇报结论请说人话，先讲影响和选项。"), 0o644)
+
+	t.Run("config precedence CLI over env over config.toml over default", func(t *testing.T) {
+		mock.reset("pass")
+		repo := initTempGitRepo(t, false)
+
+		// config.toml threshold beats the built-in default.
+		writeConfig(t, `
+threshold = 0.80
+ask_threshold = 0.10
+max_retries = 1
+lint_reminder = false
+`)
+		var out, errBuf bytes.Buffer
+		rc := Run([]string{"--repo", repo, "--endpoint", mock.server.URL, "--json"}, &out, &errBuf)
+		if rc != 0 {
+			t.Fatalf("expected exit 0, got %d (err=%s)", rc, errBuf.String())
+		}
+		var rep gateReport
+		if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+			t.Fatalf("invalid json output: %v", err)
+		}
+		if rep.Threshold != 0.80 {
+			t.Fatalf("expected config threshold 0.80, got %v", rep.Threshold)
+		}
+		if rep.AskThreshold != 0.10 {
+			t.Fatalf("expected config ask_threshold 0.10, got %v", rep.AskThreshold)
+		}
+		if rep.LintReminder != "" {
+			t.Fatalf("expected lint_reminder = false to disable reminder, got %q", rep.LintReminder)
+		}
+
+		// env var beats config.toml.
+		t.Setenv("DGATE_THRESHOLD", "0.70")
+		var outE, errE bytes.Buffer
+		rcE := Run([]string{"--repo", repo, "--endpoint", mock.server.URL, "--json", "--force"}, &outE, &errE)
+		if rcE != 0 {
+			t.Fatalf("expected exit 0, got %d (err=%s)", rcE, errE.String())
+		}
+		var repE gateReport
+		_ = json.Unmarshal(outE.Bytes(), &repE)
+		if repE.Threshold != 0.70 {
+			t.Fatalf("expected env threshold 0.70, got %v", repE.Threshold)
+		}
+
+		// CLI flag beats both env var and config.toml.
+		var outC, errC bytes.Buffer
+		rcC := Run([]string{"--repo", repo, "--endpoint", mock.server.URL, "--json", "--force", "--threshold", "0.60"}, &outC, &errC)
+		if rcC != 0 {
+			t.Fatalf("expected exit 0, got %d (err=%s)", rcC, errC.String())
+		}
+		var repC gateReport
+		_ = json.Unmarshal(outC.Bytes(), &repC)
+		if repC.Threshold != 0.60 {
+			t.Fatalf("expected CLI threshold 0.60, got %v", repC.Threshold)
+		}
+	})
+
+	t.Run("userinfo context injection, 512-char hard limit, and ask_user forwarding", func(t *testing.T) {
+		okProfile := "I am a vibe-coding user without much programming background. " +
+			"Report conclusions in plain language and lead with impact and options."
+
+		cfgPath := writeConfig(t, "userinfo = \""+okProfile+"\"\n")
 
 		var outOK, errOK bytes.Buffer
-		rcOK := Run([]string{"context", "--userinfo", okProfile}, &outOK, &errOK)
-		if rcOK != 0 || !strings.Contains(outOK.String(), "说人话") {
+		rcOK := Run([]string{"context", "--config", cfgPath}, &outOK, &errOK)
+		if rcOK != 0 || !strings.Contains(outOK.String(), "plain language") {
 			t.Fatalf("expected valid userinfo context exit 0, got rc=%d out=%q err=%q", rcOK, outOK.String(), errOK.String())
 		}
 
-		// Exceeding 512 Chinese characters must be hard-blocked with exit 2
-		tooLongProfile := filepath.Join(tmp, "userinfo_long.md")
-		_ = os.WriteFile(tooLongProfile, []byte(strings.Repeat("字", 513)), 0o644)
+		// Exceeding 512 multibyte characters must be hard-blocked with exit 2.
+		// Use escaped runes so the Go source stays 100% ASCII.
+		longPath := writeConfig(t, "userinfo = \""+strings.Repeat("\u5b57", 513)+"\"\n")
 		var outLong, errLong bytes.Buffer
-		rcLong := Run([]string{"context", "--userinfo", tooLongProfile}, &outLong, &errLong)
+		rcLong := Run([]string{"context", "--config", longPath}, &outLong, &errLong)
 		if rcLong != 2 || !strings.Contains(errLong.String(), "513/512") {
 			t.Fatalf("expected 512-char hard block exit 2, got rc=%d err=%q", rcLong, errLong.String())
 		}
@@ -309,11 +386,39 @@ func TestDgateEndToEnd(t *testing.T) {
 		// ask_user should forward userinfo preferences into NEEDS_USER_DECISION
 		mock.reset("ask_user")
 		repo := initTempGitRepo(t, false)
+		writeConfig(t, "userinfo = \""+okProfile+"\"\n")
 		var outAsk, errAsk bytes.Buffer
-		rcAsk := Run([]string{"--repo", repo, "--endpoint", mock.server.URL, "--userinfo", okProfile}, &outAsk, &errAsk)
-		if rcAsk != 2 || !strings.Contains(errAsk.String(), "USER COMMUNICATION PREFERENCES") || !strings.Contains(errAsk.String(), "说人话") {
+		rcAsk := Run([]string{"--repo", repo, "--endpoint", mock.server.URL}, &outAsk, &errAsk)
+		if rcAsk != 2 || !strings.Contains(errAsk.String(), "USER COMMUNICATION PREFERENCES") || !strings.Contains(errAsk.String(), "plain language") {
 			t.Fatalf("expected userinfo forwarded in ask_user, got rc=%d err=%q", rcAsk, errAsk.String())
 		}
 	})
 
+	t.Run("invalid TOML syntax exits 2 with config error", func(t *testing.T) {
+		isolateConfig(t)
+		badPath := writeConfig(t, "threshold = [unterminated\n")
+		var out, errBuf bytes.Buffer
+		rc := Run([]string{"context", "--config", badPath}, &out, &errBuf)
+		if rc != 2 || !strings.Contains(errBuf.String(), "[dgate] config error:") {
+			t.Fatalf("expected config error exit 2, got rc=%d err=%q", rc, errBuf.String())
+		}
+
+		var out2, err2 bytes.Buffer
+		rc2 := Run([]string{"--config", badPath}, &out2, &err2)
+		if rc2 != 2 || !strings.Contains(err2.String(), "[dgate] config error:") {
+			t.Fatalf("expected config error exit 2 on main command, got rc=%d err=%q", rc2, err2.String())
+		}
+	})
+
+	t.Run("missing config file is not an error", func(t *testing.T) {
+		isolateConfig(t)
+		var out, errBuf bytes.Buffer
+		rc := Run([]string{"context"}, &out, &errBuf)
+		if rc != 0 {
+			t.Fatalf("expected exit 0 for missing config, got %d (err=%s)", rc, errBuf.String())
+		}
+		if out.String() != "" {
+			t.Fatalf("expected no output for missing config, got %q", out.String())
+		}
+	})
 }

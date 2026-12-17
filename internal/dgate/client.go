@@ -3,7 +3,6 @@ package dgate
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -132,32 +131,4 @@ func saveCache(cachePath string, cache map[string]cacheEntry) {
 	}
 	_ = os.MkdirAll(filepath.Dir(cachePath), 0o755)
 	_ = os.WriteFile(cachePath, data, 0o600)
-}
-
-func defaultRulesPath() string {
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return ""
-	}
-	return filepath.Join(home, ".config", "dgate", "rules.json")
-}
-
-func expandHomePath(p string) string {
-	if p == "" {
-		return ""
-	}
-	if p == "~" || (len(p) >= 2 && p[0] == '~' && (p[1] == '/' || p[1] == filepath.Separator)) {
-		home, err := os.UserHomeDir()
-		if err == nil && home != "" {
-			if p == "~" {
-				return home
-			}
-			return filepath.Join(home, p[2:])
-		}
-	}
-	return p
-}
-
-func isNotExist(err error) bool {
-	return errors.Is(err, os.ErrNotExist)
 }

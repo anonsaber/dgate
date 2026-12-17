@@ -108,6 +108,10 @@ func buildPayload(model, diffText, docContext, mode string, maxTokens int, quest
 }
 
 func runContext(args []string, stdout, stderr io.Writer) int {
+	return runContextWithEvent(args, "context", stdout, stderr)
+}
+
+func runContextWithEvent(args []string, eventName string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("dgate context", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	configFile := fs.String("config", envOrDefault("DGATE_CONFIG_FILE", defaultConfigPath()), "Path to TOML config file")
@@ -119,14 +123,24 @@ func runContext(args []string, stdout, stderr io.Writer) int {
 	}
 
 	cfg, exists, err := loadConfig(expandHomePath(*configFile))
+	auditCfg := resolveAuditSettings(cfg)
 	if err != nil {
 		if isUserInfoLimitError(err) {
 			fmt.Fprintf(stderr, "[dgate] BLOCKED: %v\n", err)
 		} else {
 			fmt.Fprintf(stderr, "[dgate] config error: %v\n", err)
 		}
+		appendAuditEvent(auditCfg, auditEvent{
+			Event:  eventName,
+			Status: "error",
+			Error:  sanitizeAuditError(err.Error(), ""),
+		})
 		return 2
 	}
+	appendAuditEvent(auditCfg, auditEvent{
+		Event:  eventName,
+		Status: "pass",
+	})
 	if !exists || cfg.UserInfo == "" {
 		return 0
 	}
@@ -151,6 +165,13 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "context" {
 		return runContext(args[1:], stdout, stderr)
 	}
+	if len(args) > 0 && args[0] == "log" {
+		return runLogCommand(args[1:], stdout, stderr)
+	}
+	return runWithEvent(args, "check", stdout, stderr)
+}
+
+func runWithEvent(args []string, eventName string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("dgate", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
@@ -187,20 +208,25 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	// Load config.toml (missing file is fine; errors are fatal).
+	// Load global config.toml (missing file is fine; errors are fatal).
 	cfg, _, cfgErr := loadConfig(expandHomePath(*configFile))
+	auditCfg := resolveAuditSettings(cfg)
 	if cfgErr != nil {
 		if isUserInfoLimitError(cfgErr) {
 			fmt.Fprintf(stderr, "[dgate] BLOCKED: %v\n", cfgErr)
 		} else {
 			fmt.Fprintf(stderr, "[dgate] config error: %v\n", cfgErr)
 		}
+		if !*dryRun {
+			appendAuditEvent(auditCfg, auditEvent{
+				Event:  eventName,
+				Status: "error",
+				Error:  sanitizeAuditError(cfgErr.Error(), ""),
+			})
+		}
 		return 2
 	}
 
-	// Layer precedence: built-in default -> config.toml -> env var -> CLI flag.
-	// Explicit zero values in config.toml (e.g. lint_reminder = false,
-	// max_retries = 0) are preserved via pointer fields.
 	cliSet := make(map[string]bool)
 	fs.Visit(func(f *flag.Flag) { cliSet[f.Name] = true })
 
@@ -218,10 +244,13 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return val
 	}
 
-	resolveFloat := func(name, envKey string, cfgVal *float64, fallback float64) float64 {
+	resolveFloatScoped := func(name, envKey string, cfgVal, scopeVal *float64, fallback float64) float64 {
 		val := fallback
 		if cfgVal != nil {
 			val = *cfgVal
+		}
+		if scopeVal != nil {
+			val = *scopeVal
 		}
 		if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
 			if f, err := strconv.ParseFloat(v, 64); err == nil {
@@ -254,13 +283,15 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return val
 	}
 
-	resolveBool := func(name string, envKey string, cfgVal *bool, fallback bool) bool {
+	resolveBoolLayered := func(name, envKey string, fallback bool, layers ...*bool) bool {
 		val := fallback
-		if cfgVal != nil {
-			val = *cfgVal
+		for _, layer := range layers {
+			if layer != nil {
+				val = *layer
+			}
 		}
-		if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
-			val = v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes")
+		if b, ok := parseEnvBool(os.Getenv(envKey)); ok {
+			val = b
 		}
 		if cliSet[name] {
 			if b, err := strconv.ParseBool(fs.Lookup(name).Value.String()); err == nil {
@@ -270,26 +301,77 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return val
 	}
 
-	modelName := resolveString("model", "DGATE_MODEL", cfg.Model)
-	endpointURL := resolveString("endpoint", "DGATE_ENDPOINT", cfg.Endpoint)
-	thresholdVal := resolveFloat("threshold", "DGATE_THRESHOLD", cfg.Threshold, defaultThreshold)
-	maxTokensVal := resolveInt("max-tokens", "DGATE_MAX_TOKENS", cfg.MaxTokens, defaultMaxTokens)
-	maxRetriesVal := resolveInt("max-retries", "DGATE_MAX_RETRIES", cfg.MaxRetries, defaultMaxRetries)
-	timeoutVal := resolveFloat("timeout", "DGATE_TIMEOUT", cfg.Timeout, defaultTimeoutSec)
-	lintReminderEnabled := resolveBool("lint-reminder", "DGATE_LINT_REMINDER", cfg.LintReminder, true)
-
-	userInfoCount := 0
-	if cfg.UserInfo != "" {
-		userInfoCount = countNonWhitespaceChars(cfg.UserInfo)
-	}
-
 	repoRoot, gitDir, err := resolveGitRootAndDir(*repoArg)
 	if err != nil {
+		if !*dryRun {
+			st := "fail_open"
+			if *strictAPI {
+				st = "error"
+			}
+			appendAuditEvent(auditCfg, auditEvent{
+				Event:  eventName,
+				Status: st,
+				Error:  sanitizeAuditError(err.Error(), ""),
+			})
+		}
 		if *strictAPI {
 			fmt.Fprintf(stderr, "[dgate] error: %v\n", err)
 			return 1
 		}
 		return 0
+	}
+
+	// Resolve global [[scopes]] matching this repository.
+	scopeLocalOnly, scopeLintReminder, scopeThreshold, scopeRules := resolveMatchingScopes(repoRoot, cfg.Scopes)
+
+	// Load strict-whitelist <repo>/.dgate/project.toml when allowed globally.
+	allowProjectCfg := true
+	if cfg.AllowProjectConfig != nil {
+		allowProjectCfg = *cfg.AllowProjectConfig
+	}
+	if b, ok := parseEnvBool(os.Getenv("DGATE_ALLOW_PROJECT_CONFIG")); ok {
+		allowProjectCfg = b
+	}
+
+	var projCfg projectConfig
+	if allowProjectCfg {
+		var ignoredForbidden []string
+		var projErr error
+		projCfg, ignoredForbidden, _, projErr = loadProjectConfig(repoRoot)
+		if projErr != nil {
+			fmt.Fprintf(stderr, "[dgate] config error: %v\n", projErr)
+			if !*dryRun {
+				appendAuditEvent(auditCfg, auditEvent{
+					Repo:   repoRoot,
+					Event:  eventName,
+					Status: "error",
+					Error:  sanitizeAuditError(projErr.Error(), ""),
+				})
+			}
+			return 2
+		}
+		if len(ignoredForbidden) > 0 {
+			fmt.Fprintf(stderr, "[dgate] warning: .dgate/project.toml ignored forbidden key(s): %s\n", strings.Join(ignoredForbidden, ", "))
+		}
+	}
+
+	// Global security & transport settings: CLI > env > global [[scopes]] (threshold/local_only) > global config.toml > default.
+	// .dgate/project.toml can NEVER alter any of these.
+	modelName := resolveString("model", "DGATE_MODEL", cfg.Model)
+	endpointURL := resolveString("endpoint", "DGATE_ENDPOINT", cfg.Endpoint)
+	thresholdVal := resolveFloatScoped("threshold", "DGATE_THRESHOLD", cfg.Threshold, scopeThreshold, defaultThreshold)
+	maxTokensVal := resolveInt("max-tokens", "DGATE_MAX_TOKENS", cfg.MaxTokens, defaultMaxTokens)
+	maxRetriesVal := resolveInt("max-retries", "DGATE_MAX_RETRIES", cfg.MaxRetries, defaultMaxRetries)
+	timeoutVal := resolveFloatScoped("timeout", "DGATE_TIMEOUT", cfg.Timeout, nil, defaultTimeoutSec)
+
+	// Rules & lint_reminder precedence:
+	// default < global config.toml < global [[scopes]] < .dgate/project.toml < env / CLI.
+	lintReminderEnabled := resolveBoolLayered("lint-reminder", "DGATE_LINT_REMINDER", true, cfg.LintReminder, scopeLintReminder, projCfg.LintReminder)
+	repoRules := mergeRuleMaps(mergeRuleMaps(cfg.Rules, scopeRules), projCfg.Rules)
+
+	userInfoCount := 0
+	if cfg.UserInfo != "" {
+		userInfoCount = countNonWhitespaceChars(cfg.UserInfo)
 	}
 
 	cachePath := filepath.Join(gitDir, ".dgate_cache.json")
@@ -306,6 +388,12 @@ func Run(args []string, stdout, stderr io.Writer) int {
 			diffText, _, err := collectDiff(repoRoot, *revRange, *staged)
 			if err != nil {
 				fmt.Fprintf(stderr, "[dgate] error: %v\n", err)
+				appendAuditEvent(auditCfg, auditEvent{
+					Repo:   repoRoot,
+					Event:  "dismiss",
+					Status: "error",
+					Error:  sanitizeAuditError(err.Error(), ""),
+				})
 				return 1
 			}
 			if diffText == "" {
@@ -329,6 +417,13 @@ func Run(args []string, stdout, stderr io.Writer) int {
 			TS:     float64(time.Now().Unix()),
 		}
 		saveCache(cachePath, cache)
+		appendAuditEvent(auditCfg, auditEvent{
+			Repo:          repoRoot,
+			Event:         "dismiss",
+			Status:        "dismissed",
+			DiffHash:      dismissTarget,
+			DismissReason: reasonText,
+		})
 		if *jsonOut {
 			writeJSON(stdout, map[string]string{
 				"status":    "dismissed",
@@ -343,6 +438,18 @@ func Run(args []string, stdout, stderr io.Writer) int {
 
 	diffText, changedFiles, err := collectDiff(repoRoot, *revRange, *staged)
 	if err != nil {
+		if !*dryRun {
+			st := "fail_open"
+			if *strictAPI {
+				st = "error"
+			}
+			appendAuditEvent(auditCfg, auditEvent{
+				Repo:   repoRoot,
+				Event:  eventName,
+				Status: st,
+				Error:  sanitizeAuditError(err.Error(), ""),
+			})
+		}
 		if *strictAPI {
 			fmt.Fprintf(stderr, "[dgate] error: %v\n", err)
 			return 1
@@ -351,6 +458,13 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if diffText == "" {
+		if !*dryRun {
+			appendAuditEvent(auditCfg, auditEvent{
+				Repo:   repoRoot,
+				Event:  eventName,
+				Status: "pass",
+			})
+		}
 		if *jsonOut {
 			writeJSON(stdout, gateReport{Status: "pass", Reason: "empty_diff"})
 		} else if *verbose || *dryRun {
@@ -375,6 +489,13 @@ func Run(args []string, stdout, stderr io.Writer) int {
 			if reason == "" {
 				reason = "dismissed"
 			}
+			appendAuditEvent(auditCfg, auditEvent{
+				Repo:          repoRoot,
+				Event:         eventName,
+				Status:        "dismissed",
+				DiffHash:      diffHash,
+				DismissReason: reason,
+			})
 			if *jsonOut {
 				writeJSON(stdout, gateReport{
 					Status:       "pass",
@@ -394,6 +515,13 @@ func Run(args []string, stdout, stderr io.Writer) int {
 			return 0
 		}
 		if _, ok := cache["approved:"+diffHash]; ok {
+			appendAuditEvent(auditCfg, auditEvent{
+				Repo:          repoRoot,
+				Event:         eventName,
+				Status:        "dismissed",
+				DiffHash:      diffHash,
+				DismissReason: "user_approved",
+			})
 			if *jsonOut {
 				writeJSON(stdout, gateReport{
 					Status:       "pass",
@@ -414,11 +542,19 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	// Layer 1: Deterministic local hard checks (0ms, 0 API calls, exact file:line).
-	localFindings := runLocalChecks(repoRoot, *revRange, *staged, diffText, cfg.Rules)
-	localOnly := matchesLocalOnlyPaths(repoRoot, cfg.LocalOnlyPaths)
+	// Layer 1: Deterministic local hard checks (0ms, 0 API calls, exact file:line),
+	// with per-file [[paths]] rule evaluation from .dgate/project.toml.
+	localFindings := runLocalChecks(repoRoot, *revRange, *staged, diffText, repoRules, projCfg.Paths)
+	localOnly := matchesLocalOnlyPaths(repoRoot, cfg.LocalOnlyPaths) || (scopeLocalOnly != nil && *scopeLocalOnly)
 
 	if !*dryRun && len(localFindings) > 0 {
+		appendAuditEvent(auditCfg, auditEvent{
+			Repo:       repoRoot,
+			Event:      eventName,
+			Status:     "blocked_local",
+			DiffHash:   diffHash,
+			Layer1Hits: toAuditLayer1Hits(localFindings),
+		})
 		report := gateReport{
 			Status:        "blocked",
 			Reason:        "local_rule_violation",
@@ -455,9 +591,15 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	// Privacy isolation: repositories matching local_only_paths never send
-	// diffs or snippets to any external API.
+	// Privacy isolation: repositories matching local_only_paths or scope.local_only
+	// never send diffs or snippets to any external API.
 	if localOnly && !*dryRun {
+		appendAuditEvent(auditCfg, auditEvent{
+			Repo:     repoRoot,
+			Event:    eventName,
+			Status:   "skipped_local_only",
+			DiffHash: diffHash,
+		})
 		if *jsonOut {
 			writeJSON(stdout, gateReport{
 				Status:        "pass",
@@ -489,7 +631,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		mode = "with_docs"
 	}
 
-	questions, hints := buildQuestions(mode, cfg.Rules)
+	semanticRules := mergeMatchingPathSemanticRules(repoRules, changedFiles, projCfg.Paths)
+	questions, hints := buildQuestions(mode, semanticRules)
 	qNames := make([]string, 0, len(questions))
 	for k := range questions {
 		qNames = append(qNames, k)
@@ -529,6 +672,13 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if len(questions) == 0 {
+		appendAuditEvent(auditCfg, auditEvent{
+			Repo:     repoRoot,
+			Event:    eventName,
+			Status:   "skipped_no_rules",
+			DiffHash: diffHash,
+			Mode:     mode,
+		})
 		if *jsonOut {
 			writeJSON(stdout, gateReport{
 				Status:        "pass",
@@ -560,6 +710,13 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	if !*force {
 		if entry, ok := cache[cacheKey]; ok {
 			if entry.Status == "pass" {
+				appendAuditEvent(auditCfg, auditEvent{
+					Repo:     repoRoot,
+					Event:    eventName,
+					Status:   "pass",
+					DiffHash: diffHash,
+					Mode:     mode,
+				})
 				if *jsonOut {
 					writeJSON(stdout, gateReport{
 						Status:       "pass",
@@ -574,6 +731,13 @@ func Run(args []string, stdout, stderr io.Writer) int {
 				return 0
 			}
 			if entry.Blocks >= maxRetriesVal {
+				appendAuditEvent(auditCfg, auditEvent{
+					Repo:     repoRoot,
+					Event:    eventName,
+					Status:   "anti_loop_bypass",
+					DiffHash: diffHash,
+					Mode:     mode,
+				})
 				if *jsonOut {
 					writeJSON(stdout, gateReport{
 						Status:       "pass",
@@ -593,13 +757,25 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	// Resolve the API key: GEMINI_API_KEY env var > config.toml api_key >
+	// Resolve the API key: GEMINI_API_KEY env var > global config.toml api_key >
 	// empty. An empty key still fails open (exit 0) unless --strict-api.
 	apiKey := strings.TrimSpace(os.Getenv("GEMINI_API_KEY"))
 	if apiKey == "" && cfg.APIKey != nil {
 		apiKey = strings.TrimSpace(*cfg.APIKey)
 	}
 	if apiKey == "" {
+		st := "fail_open"
+		if *strictAPI {
+			st = "error"
+		}
+		appendAuditEvent(auditCfg, auditEvent{
+			Repo:     repoRoot,
+			Event:    eventName,
+			Status:   st,
+			DiffHash: diffHash,
+			Mode:     mode,
+			Error:    "GEMINI_API_KEY is not set",
+		})
 		fmt.Fprintln(stderr, "[dgate] skipped: GEMINI_API_KEY is not set (use --strict-api to fail closed).")
 		if *strictAPI {
 			return 1
@@ -610,6 +786,19 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	start := time.Now()
 	resp, err := callDecisionsAPI(endpointURL, apiKey, payload, time.Duration(timeoutVal*float64(time.Second)))
 	if err != nil {
+		st := "fail_open"
+		if *strictAPI {
+			st = "error"
+		}
+		appendAuditEvent(auditCfg, auditEvent{
+			Repo:      repoRoot,
+			Event:     eventName,
+			Status:    st,
+			DiffHash:  diffHash,
+			Mode:      mode,
+			LatencyMS: time.Since(start).Milliseconds(),
+			Error:     sanitizeAuditError(err.Error(), apiKey),
+		})
 		fmt.Fprintf(stderr, "[dgate] api error: %v\n", err)
 		if *strictAPI {
 			return 1
@@ -619,6 +808,19 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	elapsedMS := time.Since(start).Milliseconds()
 
 	if resp.PromptFeedback != nil && resp.PromptFeedback.BlockReason != "" {
+		st := "fail_open"
+		if *strictAPI {
+			st = "error"
+		}
+		appendAuditEvent(auditCfg, auditEvent{
+			Repo:      repoRoot,
+			Event:     eventName,
+			Status:    st,
+			DiffHash:  diffHash,
+			Mode:      mode,
+			LatencyMS: elapsedMS,
+			Error:     sanitizeAuditError("input blocked by API policy: "+resp.PromptFeedback.BlockReason, apiKey),
+		})
 		fmt.Fprintf(stderr, "[dgate] skipped: input blocked by API policy (%s).\n", resp.PromptFeedback.BlockReason)
 		if *strictAPI {
 			return 1
@@ -687,6 +889,17 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		cache[cacheKey] = cacheEntry{Status: "verify", Blocks: newBlocks, TS: float64(time.Now().Unix())}
 		saveCache(cachePath, cache)
 
+		appendAuditEvent(auditCfg, auditEvent{
+			Repo:            repoRoot,
+			Event:           eventName,
+			Status:          "verify",
+			DiffHash:        diffHash,
+			Mode:            mode,
+			LatencyMS:       elapsedMS,
+			InputTokens:     inputTokens,
+			Layer2Triggered: toAuditLayer2Hits(triggered),
+		})
+
 		if *jsonOut {
 			writeJSON(stdout, report)
 		} else {
@@ -716,6 +929,16 @@ func Run(args []string, stdout, stderr io.Writer) int {
 
 	cache[cacheKey] = cacheEntry{Status: "pass", Blocks: 0, TS: float64(time.Now().Unix())}
 	saveCache(cachePath, cache)
+
+	appendAuditEvent(auditCfg, auditEvent{
+		Repo:        repoRoot,
+		Event:       eventName,
+		Status:      "pass",
+		DiffHash:    diffHash,
+		Mode:        mode,
+		LatencyMS:   elapsedMS,
+		InputTokens: inputTokens,
+	})
 
 	if *jsonOut {
 		writeJSON(stdout, report)

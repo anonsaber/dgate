@@ -761,17 +761,14 @@ func matchesInlineTestCode(code, ext string) bool {
 }
 
 // runLocalChecks executes all enabled Layer 1 deterministic checks over the
-// collected unified diff. It makes zero network calls and reports exact
-// file:line locations.
-func runLocalChecks(repoRoot, revRange string, stagedOnly bool, diffText string, userRules map[string]userRuleSpec) []localFinding {
+// collected unified diff, resolving optional per-file [[paths]] overrides from
+// .dgate/project.toml. It makes zero network calls and reports exact file:line
+// locations.
+func runLocalChecks(repoRoot, revRange string, stagedOnly bool, diffText string, repoRules map[string]userRuleSpec, projectPaths []projectPathRule) []localFinding {
 	files := parseUnifiedDiff(diffText)
 	if len(files) == 0 {
 		return nil
 	}
-
-	checkNonEnglish := isLocalRuleEnabled("non_english_code_or_comments", userRules)
-	checkInlineTests := isLocalRuleEnabled("inline_unit_tests", userRules)
-	checkInvariant := isLocalRuleEnabled("invariant_protection", userRules)
 
 	var findings []localFinding
 
@@ -781,6 +778,10 @@ func runLocalChecks(repoRoot, revRange string, stagedOnly bool, diffText string,
 			continue
 		}
 		ext := strings.ToLower(filepath.Ext(relPath))
+		fileRules := resolveFileLocalRules(relPath, repoRules, projectPaths)
+		checkNonEnglish := isLocalRuleEnabled("non_english_code_or_comments", fileRules)
+		checkInlineTests := isLocalRuleEnabled("inline_unit_tests", fileRules)
+		checkInvariant := isLocalRuleEnabled("invariant_protection", fileRules)
 
 		// Rule 1 & Rule 2 operate on added lines in source files, sharing a
 		// single per-hunk scan state so multi-line comments and strings stay accurate.

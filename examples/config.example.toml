@@ -3,9 +3,9 @@
 # Copy this file to ~/.config/dgate/config.toml and uncomment what you need.
 # Every setting is optional; unset keys fall back to built-in defaults.
 #
-# Precedence (highest wins): CLI flag > environment variable > this file > built-in default.
-# For example: --threshold beats DGATE_THRESHOLD, which beats `threshold` here,
-# which beats the built-in default 0.75.
+# Precedence (highest wins):
+#   Global security/transport: CLI flag > env var > [[scopes]] (local_only/threshold) > config.toml > default
+#   Rules & lint_reminder:     CLI flag / env var > .dgate/project.toml [[paths]] > .dgate/project.toml > [[scopes]] > config.toml > default
 
 # Decision model name (env: DGATE_MODEL)
 #model = "gemini-decision-2"
@@ -32,6 +32,14 @@
 
 # Emit a stack-specific lint reminder when source code changed (env: DGATE_LINT_REMINDER)
 #lint_reminder = true
+
+# Allow loading strict-whitelist <repo>/.dgate/project.toml (env: DGATE_ALLOW_PROJECT_CONFIG)
+#allow_project_config = true
+
+# Global JSONL audit log (never writes inside repositories; metadata only, no source snippets)
+#log_enabled = true                                    # env: DGATE_LOG_ENABLED
+#log_file = "~/.local/state/dgate/events.jsonl"        # env: DGATE_LOG_FILE (default: $XDG_STATE_HOME/dgate/events.jsonl)
+#log_max_bytes = 5242880                               # 5 MiB; rotates to <log_file>.1
 
 # Privacy isolation: repositories matching any path prefix or glob run Layer 1
 # local deterministic checks only and NEVER send diffs to any external API.
@@ -71,3 +79,13 @@ instructions = "Does the GIT DIFF replace or bypass real end-to-end verification
 true_description = "Tests mock out core integration paths instead of exercising real end-to-end behavior."
 false_description = "Tests exercise real end-to-end flows or only mock unavoidable external network boundaries."
 hint = "Prefer real end-to-end verification over brittle mocks for core integration paths."
+
+# Zero-intrusion repository-scoped overrides (no files needed inside target repos).
+# Multiple matching [[scopes]] merge in order of appearance (later wins).
+#[[scopes]]
+#path = "~/Work/legacy-app/**"
+#local_only = true
+#lint_reminder = false
+#threshold = 0.80
+#[scopes.rules.non_english_code_or_comments]
+#enabled = false

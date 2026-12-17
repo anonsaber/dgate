@@ -21,7 +21,15 @@ Only runs when the repo is not in `local_only_paths` **and** at least one semant
 
 - **Focused rule set** (`with_docs` by default): `doc_or_spec_contradiction`, `doc_drift_needs_update`, `undocumented_workaround_or_deviation` (ensuring new non-standard workarounds add an inline `@invariant` comment + doc entry), plus any custom `[rules.<name>]` in `config.toml`.
 - **Silent `VERIFY` loop (no user popups)**: instead of blind hard-blocking or showing `1/2/3` menus to humans, semantic hits (`>= threshold`, default `0.75`) emit a restrained `[dgate] VERIFY` prompt to the main AI stating that `dgate` cannot see conversation history—the AI silently fixes real omissions, or silently runs `dgate --dismiss <diff_hash> --reason "<brief reason>"` when a change was explicitly requested or is a false positive.
-- **Zero output tokens & free-tier friendly**: ~120–800 ms via Google AI Studio Decisions API (`37,500` default input token budget, 0 output tokens), with `.git/.dgate_cache.json` deduplication, Layer 2 `--max-retries` anti-loop, and stack-specific lint reminders.
+- **Zero output tokens & free-tier friendly**: ~120–800 ms via Google AI Studio Decisions API (`37,500` default input token budget, 0 output tokens), with `.git/.dgate_cache.json` deduplication, Layer 2 `--max-retries` anti-loop, stack-specific lint reminders, and a non-intrusive XDG JSONL audit log (`dgate log`).
+
+### Repository & Folder-Level Rules
+- **Global zero-intrusion `[[scopes]]`** (`~/.config/dgate/config.toml`): customize `local_only`, `lint_reminder`, `threshold`, and rule overrides per repository path (`~`, directory prefixes, `/**`, globs, symlinked directories) without adding any file to target repositories.
+- **Safe-whitelist `<repo>/.dgate/project.toml` + `[[paths]]`**: optional single project file supporting repository-wide `[rules.*]`, `lint_reminder`, and folder/file-level `[[paths]]` (`dir/**`, `**/*.ext`, `dir/*`, `*.ext`). `ignore = true` skips `non_english_code_or_comments` and `inline_unit_tests` while keeping `@invariant` protection active by default. Security-sensitive global keys (`api_key`, `endpoint`, `model`, `local_only*`, `log_*`, `userinfo`, `threshold`, etc.) are strictly ignored; set `allow_project_config = false` (or `DGATE_ALLOW_PROJECT_CONFIG=0`) to disable project configs globally.
+
+### Non-Intrusive Global Audit Log (`dgate log`)
+- Appends metadata-only JSONL events to `$XDG_STATE_HOME/dgate/events.jsonl` (default `~/.local/state/dgate/events.jsonl`; `0700` dir, `0600` file, auto-rotates to `.1` at `5 MiB`, never writes inside repositories, never logs source snippets or API keys, silently ignores I/O failures).
+- Inspect history anytime with `dgate log` (`--limit`, `--dismissed`, `--repo <path|.>`, `--status`, `--json`).
 
 See [`docs/DESIGN.md`](docs/DESIGN.md) (plus [`docs/PAIN_POINTS.md`](docs/PAIN_POINTS.md) and [`docs/SCOPE_REDUCTION.md`](docs/SCOPE_REDUCTION.md)) for the full design rationale.
 
@@ -55,6 +63,10 @@ dgate --range main..HEAD
 # Silently dismiss a verified false positive or user-authorized exception (caches 0ms pass)
 dgate --dismiss current --reason "user explicitly requested this behavior"
 
+# Inspect global audit log (or review AI self-dismissal reasons)
+dgate log --limit 20
+dgate log --dismissed --repo .
+
 # Output JSON results / adjust threshold
 dgate --json --threshold 0.80
 ```
@@ -67,7 +79,8 @@ The `hooks/` and `examples/` directories ship ready-to-use templates:
 - `hooks/antigravity-hooks.json`: merge into `~/.gemini/config/hooks.json` (Antigravity `SessionStart` + `Stop` hooks via native `dgate hook agy`, speaking strict protojson with exit `0`)
 - `hooks/omnigent-policy.yaml`: plug into the Omnigent global verification gate
 - `hooks/git-pre-push.sh`: configure as a global Git `pre-push` hook
-- `examples/config.example.toml`: copy to `~/.config/dgate/config.toml` for unified settings (`local_only_paths`, `api_key`, Layer 1/Layer 2 rule toggles, custom rules, and `userinfo` injected via `dgate context` with a **512 non-whitespace character** hard limit)
+- `examples/config.example.toml`: copy to `~/.config/dgate/config.toml` for unified settings (`local_only_paths`, `[[scopes]]`, `log_*`, `allow_project_config`, `api_key`, Layer 1/Layer 2 rule toggles, custom rules, and `userinfo` injected via `dgate context` with a **512 non-whitespace character** hard limit)
+- `examples/project.example.toml`: copy to `<repo>/.dgate/project.toml` for optional repository-wide and folder-level (`[[paths]]`) whitelisted rules
 
 ## Configuration (`~/.config/dgate/config.toml`)
 
@@ -114,6 +127,9 @@ Precedence is strictly: **CLI flag > environment variable > config.toml > built-
 | `DGATE_MAX_RETRIES` | `2` | Maximum consecutive Layer 2 `VERIFY` prompts on the same diff (does not bypass Layer 1) |
 | `DGATE_TIMEOUT` | `15.0` | HTTP timeout in seconds |
 | `DGATE_LINT_REMINDER` | `1` | Set to `0` to disable stack-specific lint reminders |
+| `DGATE_ALLOW_PROJECT_CONFIG` | `1` | Set to `0` to ignore `<repo>/.dgate/project.toml` globally |
+| `DGATE_LOG_FILE` | `$XDG_STATE_HOME/dgate/events.jsonl` | Path to the global JSONL audit log (fallback `~/.local/state/dgate/events.jsonl`) |
+| `DGATE_LOG_ENABLED` | `1` | Set to `0` to disable global audit logging |
 | `DGATE_CONFIG_FILE` | `~/.config/dgate/config.toml` | Path to the unified TOML config file |
 | `DGATE_SKIP` | empty | Set to `1` to skip the check temporarily |
 

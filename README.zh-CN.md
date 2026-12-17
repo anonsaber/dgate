@@ -21,7 +21,15 @@
 
 - **精简规则集**（默认在 `with_docs` 模式生效）：`doc_or_spec_contradiction`、`doc_drift_needs_update`、`undocumented_workaround_or_deviation`（核对新引入的非标准妥协是否补齐 `@invariant` 贴身注释与仓库文档），以及用户自定义的 `[rules.<name>]`。
 - **静默 `VERIFY` 闭环（零人类打扰）**：彻底取消面向人类的灰色区弹窗。语义层命中（`>= threshold`，默认 `0.75`）时输出克制的后台 `[dgate] VERIFY` 提醒，明确告知门禁看不到对话历史与用户原始意图——真漏则由主 AI 静默补齐；确系误报或用户明确要求，严禁盲目改代码，静默执行 `dgate --dismiss <diff_hash> --reason "<简洁理由>"` 放行。
-- **0 输出 token + 免费额度友好**：基于 Google AI Studio Decisions API（默认 `37,500` 输入 token 预算、0 output tokens），配合 `.git/.dgate_cache.json` 去重、Layer 2 `--max-retries` 防循环与按语言栈自动 Lint 提醒。
+- **0 输出 token + 免费额度友好**：基于 Google AI Studio Decisions API（默认 `37,500` 输入 token 预算、0 output tokens），配合 `.git/.dgate_cache.json` 去重、Layer 2 `--max-retries` 防循环、按语言栈自动 Lint 提醒与无业务侵入的全局审计日志（`dgate log`）。
+
+### 仓库级与文件夹级规则
+- **全局零侵入 `[[scopes]]`**（`~/.config/dgate/config.toml`）：无需往业务仓库放任何文件，按仓库路径（支持 `~`、目录前缀、`/**`、glob 与软链目录）定制 `local_only`、`lint_reminder`、`threshold` 与规则开关，多条命中按顺序合并。
+- **安全白名单 `<repo>/.dgate/project.toml` + `[[paths]]`**：可选单文件支持仓库级 `[rules.*]`、`lint_reminder` 与文件夹/文件级 `[[paths]]`（`dir/**`、`**/*.ext`、`dir/*`、`*.ext`）。`ignore = true` 跳过 `non_english_code_or_comments` 与 `inline_unit_tests`，默认仍保留 `@invariant` 防篡改保护。严禁覆盖 `api_key`、`endpoint`、`model`、`local_only*`、`log_*`、`userinfo`、`threshold` 等全局安全项；可用 `allow_project_config = false`（或 `DGATE_ALLOW_PROJECT_CONFIG=0`）全局关闭。
+
+### 无业务侵入全局审计日志（`dgate log`）
+- 默认以单行 JSONL 追加写入 `$XDG_STATE_HOME/dgate/events.jsonl`（未设置时为 `~/.local/state/dgate/events.jsonl`；目录 `0700`、文件 `0600`，超 5MB 自动轮转为 `.1`，绝不落盘源码 snippet 或 `api_key`，I/O 异常静默降级）。
+- 随时用 `dgate log` 抽查历史与 AI 自辩放行理由（支持 `--limit`、`--dismissed`、`--repo <path|.>`、`--status`、`--json`）。
 
 完整设计与背景见 [`docs/DESIGN.md`](docs/DESIGN.md)、[`docs/PAIN_POINTS.md`](docs/PAIN_POINTS.md) 与 [`docs/SCOPE_REDUCTION.md`](docs/SCOPE_REDUCTION.md)。
 
@@ -55,6 +63,10 @@ dgate --range main..HEAD
 # 静默放行经自核确认的误报或用户明确要求（写入缓存，下次 0ms 放行）
 dgate --dismiss current --reason "user explicitly requested this behavior"
 
+# 查看全局审计日志（或专门抽查 AI 自辩放行记录）
+dgate log --limit 20
+dgate log --dismissed --repo .
+
 # 输出 JSON 结果 / 调整阈值
 dgate --json --threshold 0.80
 ```
@@ -67,7 +79,8 @@ dgate --json --threshold 0.80
 - `hooks/antigravity-hooks.json`：合并到 `~/.gemini/config/hooks.json`（Antigravity `SessionStart` + `Stop` 钩子，通过原生 `dgate hook agy` 输出严格 protojson 并以 exit `0` 结束）
 - `hooks/omnigent-policy.yaml`：接入 Omnigent 全局验证门禁
 - `hooks/git-pre-push.sh`：配置为全局 Git `pre-push` 钩子
-- `examples/config.example.toml`：复制到 `~/.config/dgate/config.toml`，统一配置 `local_only_paths`、`api_key`、Layer 1/Layer 2 规则开关、自定义规则以及 `userinfo`（`SessionStart` 通过 `dgate context` 自动注入，**硬性限制不超过 512 个非空白字符**，超限退出 `2` 拦截）
+- `examples/config.example.toml`：复制到 `~/.config/dgate/config.toml`，统一配置 `local_only_paths`、`[[scopes]]`、`log_*`、`allow_project_config`、`api_key`、Layer 1/Layer 2 规则开关、自定义规则以及 `userinfo`（`SessionStart` 通过 `dgate context` 自动注入，**硬性限制不超过 512 个非空白字符**，超限退出 `2` 拦截）
+- `examples/project.example.toml`：复制到 `<repo>/.dgate/project.toml`，按需配置白名单内的仓库级与文件夹级（`[[paths]]`）规则
 
 ## 配置文件（`~/.config/dgate/config.toml`）
 
@@ -114,6 +127,9 @@ instructions = "Does the GIT DIFF replace real end-to-end verification with brit
 | `DGATE_MAX_RETRIES` | `2` | 同一 diff 连续触发 Layer 2 `VERIFY` 的防循环上限（不绕过 Layer 1） |
 | `DGATE_TIMEOUT` | `15.0` | HTTP 超时秒数 |
 | `DGATE_LINT_REMINDER` | `1` | 设为 `0` 关闭按语言栈的自动 Lint 提醒 |
+| `DGATE_ALLOW_PROJECT_CONFIG` | `1` | 设为 `0` 全局忽略 `<repo>/.dgate/project.toml` |
+| `DGATE_LOG_FILE` | `$XDG_STATE_HOME/dgate/events.jsonl` | 全局 JSONL 审计日志路径（默认 `~/.local/state/dgate/events.jsonl`） |
+| `DGATE_LOG_ENABLED` | `1` | 设为 `0` 关闭全局审计日志 |
 | `DGATE_CONFIG_FILE` | `~/.config/dgate/config.toml` | 统一 TOML 配置文件路径 |
 | `DGATE_SKIP` | 空 | 设为 `1` 临时跳过检查 |
 

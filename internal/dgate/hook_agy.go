@@ -90,7 +90,7 @@ func runHookAgy(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 // message by running the same `dgate context` code path.
 func agySessionStart(configFile string, stdout io.Writer) int {
 	var out, errOut strings.Builder
-	rc := runContext([]string{"--config", configFile}, &out, &errOut)
+	rc := runContextWithEvent([]string{"--config", configFile}, "hook_agy_session_start", &out, &errOut)
 
 	message := strings.TrimSpace(out.String())
 	if rc != 0 {
@@ -131,7 +131,7 @@ func agyStop(configFile string, input agyHookInput, stdout io.Writer) int {
 		gateArgs = append(gateArgs, "--endpoint", endpoint)
 	}
 	var out, errOut strings.Builder
-	rc := Run(gateArgs, &out, &errOut)
+	rc := runWithEvent(gateArgs, "hook_agy_stop", &out, &errOut)
 	if rc == 2 {
 		reason := strings.TrimSpace(errOut.String())
 		if reason == "" {

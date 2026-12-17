@@ -56,23 +56,74 @@ func isNotExist(err error) bool {
 	return errors.Is(err, os.ErrNotExist)
 }
 
+// scopeConfig defines path-scoped global overrides in ~/.config/dgate/config.toml
+// without placing any files inside target repositories.
+type scopeConfig struct {
+	Path         string                  `toml:"path"`
+	LocalOnly    *bool                   `toml:"local_only"`
+	LintReminder *bool                   `toml:"lint_reminder"`
+	Threshold    *float64                `toml:"threshold"`
+	Rules        map[string]userRuleSpec `toml:"rules"`
+}
+
 // fileConfig mirrors the optional top-level settings of config.toml.
 // Pointer fields stay nil when the corresponding key is absent so the
 // precedence chain (CLI flag > env var > config.toml > built-in default)
 // can distinguish "unset" from an explicitly written zero value such as
 // lint_reminder = false or max_retries = 0.
 type fileConfig struct {
-	Model          *string                 `toml:"model"`
-	Endpoint       *string                 `toml:"endpoint"`
-	APIKey         *string                 `toml:"api_key"`
-	Threshold      *float64                `toml:"threshold"`
-	MaxTokens      *int                    `toml:"max_tokens"`
-	MaxRetries     *int                    `toml:"max_retries"`
-	Timeout        *float64                `toml:"timeout"`
-	LintReminder   *bool                   `toml:"lint_reminder"`
-	LocalOnlyPaths []string                `toml:"local_only_paths"`
-	UserInfo       string                  `toml:"userinfo"`
-	Rules          map[string]userRuleSpec `toml:"rules"`
+	Model              *string                 `toml:"model"`
+	Endpoint           *string                 `toml:"endpoint"`
+	APIKey             *string                 `toml:"api_key"`
+	Threshold          *float64                `toml:"threshold"`
+	MaxTokens          *int                    `toml:"max_tokens"`
+	MaxRetries         *int                    `toml:"max_retries"`
+	Timeout            *float64                `toml:"timeout"`
+	LintReminder       *bool                   `toml:"lint_reminder"`
+	LocalOnlyPaths     []string                `toml:"local_only_paths"`
+	LogFile            *string                 `toml:"log_file"`
+	LogEnabled         *bool                   `toml:"log_enabled"`
+	LogMaxBytes        *int64                  `toml:"log_max_bytes"`
+	AllowProjectConfig *bool                   `toml:"allow_project_config"`
+	UserInfo           string                  `toml:"userinfo"`
+	Rules              map[string]userRuleSpec `toml:"rules"`
+	Scopes             []scopeConfig           `toml:"scopes"`
+}
+
+// resolveMatchingScopes merges all [[scopes]] entries matching repoRoot in
+// order of appearance (later entries override earlier ones). It reuses
+// matchesLocalOnlyPaths so ~, directory prefixes, /**, globs, and symlinked
+// directories behave identically.
+func resolveMatchingScopes(repoRoot string, scopes []scopeConfig) (*bool, *bool, *float64, map[string]userRuleSpec) {
+	var localOnly *bool
+	var lintReminder *bool
+	var threshold *float64
+	var rules map[string]userRuleSpec
+
+	for _, sc := range scopes {
+		if strings.TrimSpace(sc.Path) == "" {
+			continue
+		}
+		if !matchesLocalOnlyPaths(repoRoot, []string{sc.Path}) {
+			continue
+		}
+		if sc.LocalOnly != nil {
+			v := *sc.LocalOnly
+			localOnly = &v
+		}
+		if sc.LintReminder != nil {
+			v := *sc.LintReminder
+			lintReminder = &v
+		}
+		if sc.Threshold != nil {
+			v := *sc.Threshold
+			threshold = &v
+		}
+		if len(sc.Rules) > 0 {
+			rules = mergeRuleMaps(rules, sc.Rules)
+		}
+	}
+	return localOnly, lintReminder, threshold, rules
 }
 
 // userInfoLimitError marks a userinfo value that exceeds the hard cap so the

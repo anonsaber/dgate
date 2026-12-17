@@ -1,0 +1,48 @@
+# Optional repository-level dgate configuration (<repo>/.dgate/project.toml)
+#
+# Strict security whitelist: ONLY `lint_reminder`, `[rules.<name>]`, and
+# `[[paths]]` are accepted here. Security-sensitive global keys (api_key,
+# endpoint, model, local_only*, log_*, userinfo, threshold, max_tokens,
+# timeout, max_retries, allow_project_config, scopes) are strictly ignored
+# with a stderr warning.
+
+# Toggle automatic linter reminders for this repository
+#lint_reminder = true
+
+# Repository-wide rule overrides or project-specific semantic rules
+#[rules.inline_unit_tests]
+#enabled = false
+
+#[rules.sql_migration_safety]
+#mode = "all"
+#instructions = "Does the GIT DIFF drop columns or tables in a migration without a safe rollout plan?"
+#true_description = "Destructive schema change with no documented safe rollout."
+#false_description = "Additive or safely staged schema change."
+#hint = "Ensure destructive migrations follow the staged rollout guide."
+
+# Folder- and file-scoped rules inside this repository.
+# `match` uses repo-relative paths: dir/**, **/*.ext, dir/*, *.ext, or exact path.
+
+# Example 1: Allow localized comments/strings in a custom copy directory
+[[paths]]
+match = "frontend/copy/**"
+[paths.rules.non_english_code_or_comments]
+enabled = false
+
+# Example 2: Skip non_english_code_or_comments & inline_unit_tests in legacy/
+# Note: `ignore = true` STILL preserves @invariant anti-tampering protection by
+# default unless `[paths.rules.invariant_protection] enabled = false` is set.
+[[paths]]
+match = "legacy/**"
+ignore = true
+
+# Example 3: Folder-specific Layer 2 semantic rule (activated ONLY when at
+# least one changed file in the diff matches `db/migrations/**`)
+[[paths]]
+match = "db/migrations/**"
+[paths.rules.migration_idempotency]
+mode = "all"
+instructions = "Does the migration diff introduce non-idempotent DDL without guards?"
+true_description = "Migration lacks IF EXISTS / IF NOT EXISTS or transactional guards."
+false_description = "Migration statements are safe and idempotent."
+hint = "Use idempotent DDL guards in db/migrations/."

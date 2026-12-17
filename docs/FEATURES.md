@@ -36,14 +36,20 @@
 
 ---
 
-### 3. 跨 Agent 单点配置与隐私隔离
+### 3. 跨 Agent 单点配置、隐私隔离与仓库/文件夹级规则
 
 - **单一真相源（`~/.config/dgate/config.toml`）**：统一管理所有规则开关、自定义规则、语义阈值与用户画像，一次修改即在 **Claude Code、Antigravity（`dgate hook agy`）、Codex CLI、Omnigent、Git `pre-push`** 全部生效，无需在各工具或各仓库重复维护 `AGENTS.md`。
 - **隐私隔离（`local_only_paths`）**：支持按目录路径/glob 配置敏感或公司仓库，命中后强制纯本地运行 Layer 1，**绝不外发任何 diff**。
+- **零侵入仓库作用域（`[[scopes]]`）**：在全局 `config.toml` 按仓库路径（支持 `~`、目录前缀、`/**`、glob 及软链）定制 `local_only`、`lint_reminder`、`threshold` 与规则开关，无需往业务仓库落盘任何文件。
+- **安全白名单项目配置（`<repo>/.dgate/project.toml` + `[[paths]]`）**：单文件支持仓库级与文件夹级规则（`dir/**`、`**/*.ext`、`dir/*`、`*.ext`），支持 `ignore = true`（默认仍保留 `@invariant` 保护）；通过独立白名单结构体严格禁止覆盖 `api_key`、`endpoint`、`local_only*`、`log_*`、`threshold` 等全局安全项，并可用 `allow_project_config = false` 一键全局关闭。
 
----
+### 4. 无业务侵入的全局审计日志与 `dgate log`
 
-### 4. 防死循环与本地缓存（`.git/.dgate_cache.json`）
+- **独立状态目录（零仓库污染）**：默认以单行 JSONL 追加写入 `$XDG_STATE_HOME/dgate/events.jsonl`（未设置时为 `~/.local/state/dgate/events.jsonl`），目录权限 `0700`、文件 `0600`，超 `log_max_bytes`（默认 5MB）自动轮转 `.1`，任何写日志失败均静默降级、绝不影响退出码或 `stdout`。
+- **仅记元数据、严禁落盘源码**：`layer1_hits` 只记录 `{rule, file, line}`（不落源码 snippet），`error` 自动脱敏 `api_key`。
+- **随时抽查**：`dgate log` 支持 `--limit`、`--dismissed`（一键抽查 AI 自辩放行理由）、`--repo <path|.>`、`--status`、`--json`。
+
+### 5. 防死循环与本地缓存（`.git/.dgate_cache.json`）
 
 - 缓存文件保存在 `.git/` 内部，不污染工作区 `git status`；
 - 相同 diff 通过或被 `--dismiss` 后，后续检查 0ms 直接放行；

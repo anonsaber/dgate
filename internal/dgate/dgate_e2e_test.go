@@ -139,6 +139,7 @@ func TestDgateEndToEnd(t *testing.T) {
 	mock := newMockDecisionsServer()
 	defer mock.server.Close()
 	isolateConfig(t)
+	t.Setenv("DGATE_LOG_FILE", filepath.Join(t.TempDir(), "events.jsonl"))
 	t.Setenv("GEMINI_API_KEY", "test-key-go")
 
 	t.Run("Layer 1 non_english_code_or_comments and inline_unit_tests with exact file:line", func(t *testing.T) {
@@ -797,6 +798,343 @@ lint_reminder = false
 		var oA2, eA2 bytes.Buffer
 		if rc := Run([]string{"--repo", repoAL, "--endpoint", mock.server.URL, "--max-retries", "1"}, &oA2, &eA2); rc != 0 || !strings.Contains(oA2.String(), "[dgate] lint reminder:") {
 			t.Fatalf("expected lint reminder on non-JSON anti-loop bypass path: rc=%d out=%q err=%q", rc, oA2.String(), eA2.String())
+		}
+	})
+
+	t.Run("global JSONL audit log: metadata only, rotation, unwritable fail-safe, and dgate log CLI", func(t *testing.T) {
+		isolateConfig(t)
+		logDir := filepath.Join(t.TempDir(), "state")
+		logPath := filepath.Join(logDir, "events.jsonl")
+		t.Setenv("DGATE_LOG_FILE", logPath)
+		t.Setenv("GEMINI_API_KEY", "super-secret-api-key-999")
+
+		// Missing log file returns exit 0 with friendly message.
+		var oEmpty, eEmpty bytes.Buffer
+		if rc := Run([]string{"log"}, &oEmpty, &eEmpty); rc != 0 || !strings.Contains(oEmpty.String(), "no audit log found") {
+			t.Fatalf("expected friendly message on missing log: rc=%d out=%q err=%q", rc, oEmpty.String(), eEmpty.String())
+		}
+
+		// 1) blocked_local event must record rule/file/line WITHOUT source snippet.
+		mock.reset("pass")
+		repoA := initTempGitRepo(t, true)
+		secretSnippet := "SECRET_SNIPPET_MARKER_XYZ"
+		_ = os.WriteFile(filepath.Join(repoA, "src", "bad.rs"), []byte("pub fn "+secretSnippet+"() {}\n#[cfg(test)]\nmod tests {}\n"), 0o644)
+		var o1, e1 bytes.Buffer
+		if rc := Run([]string{"--repo", repoA, "--endpoint", mock.server.URL}, &o1, &e1); rc != 2 {
+			t.Fatalf("expected blocked_local exit 2, got %d", rc)
+		}
+		_ = os.Remove(filepath.Join(repoA, "src", "bad.rs"))
+
+		// 2) verify + dismiss + pass events.
+		mock.reset("verify")
+		var o2, e2 bytes.Buffer
+		if rc := Run([]string{"--repo", repoA, "--endpoint", mock.server.URL}, &o2, &e2); rc != 2 {
+			t.Fatalf("expected verify exit 2, got %d", rc)
+		}
+		var oDis, eDis bytes.Buffer
+		if rc := Run([]string{"--repo", repoA, "--dismiss", "current", "--reason", "intentional timeout change"}, &oDis, &eDis); rc != 0 {
+			t.Fatalf("expected dismiss exit 0, got %d", rc)
+		}
+
+		// 3) pass event on a second repo + hook agy SessionStart & Stop events.
+		mock.reset("pass")
+		repoB := initTempGitRepo(t, true)
+		var oB, eB bytes.Buffer
+		if rc := Run([]string{"--repo", repoB, "--endpoint", mock.server.URL}, &oB, &eB); rc != 0 {
+			t.Fatalf("expected pass exit 0 on repoB, got %d", rc)
+		}
+
+		cfgPath := writeConfig(t, "userinfo = \"Keep reports concise.\"\n")
+		var oHS, eHS bytes.Buffer
+		if rc := RunWithStdin([]string{"hook", "agy", "--config", cfgPath}, strings.NewReader(`{"hookEventName":"SessionStart","cwd":"`+filepath.ToSlash(repoB)+`"}`), &oHS, &eHS); rc != 0 || !strings.Contains(oHS.String(), `"injectSteps"`) {
+			t.Fatalf("expected hook agy SessionStart protojson: rc=%d out=%q", rc, oHS.String())
+		}
+		t.Setenv("DGATE_ENDPOINT", mock.server.URL)
+		var oHStop, eHStop bytes.Buffer
+		if rc := RunWithStdin([]string{"hook", "agy", "--config", cfgPath}, strings.NewReader(`{"hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","cwd":"`+filepath.ToSlash(repoB)+`"}`), &oHStop, &eHStop); rc != 0 || strings.TrimSpace(oHStop.String()) != "{}" {
+			t.Fatalf("expected hook agy Stop strict {}: rc=%d out=%q", rc, oHStop.String())
+		}
+
+		// Inspect raw JSONL file: permissions, no snippets, no api_key.
+		rawLog, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatalf("expected audit log at %s: %v", logPath, err)
+		}
+		if strings.Contains(string(rawLog), secretSnippet) || strings.Contains(string(rawLog), "#[cfg(test)]") {
+			t.Fatalf("audit log leaked source snippet: %s", string(rawLog))
+		}
+		if strings.Contains(string(rawLog), "super-secret-api-key-999") {
+			t.Fatalf("audit log leaked api_key: %s", string(rawLog))
+		}
+		if dirInfo, err := os.Stat(logDir); err == nil && dirInfo.Mode().Perm() != 0o700 {
+			t.Fatalf("expected log dir mode 0700, got %o", dirInfo.Mode().Perm())
+		}
+		if fileInfo, err := os.Stat(logPath); err == nil && fileInfo.Mode().Perm() != 0o600 {
+			t.Fatalf("expected log file mode 0600, got %o", fileInfo.Mode().Perm())
+		}
+
+		// Test `dgate log` filters: --json, --dismissed, --repo (via symlink), --status, --limit.
+		var oAll, eAll bytes.Buffer
+		if rc := Run([]string{"log", "--json", "--limit", "50"}, &oAll, &eAll); rc != 0 {
+			t.Fatalf("dgate log --json failed: rc=%d err=%q", rc, eAll.String())
+		}
+		var allEvents []auditEvent
+		if err := json.Unmarshal(oAll.Bytes(), &allEvents); err != nil || len(allEvents) < 6 {
+			t.Fatalf("expected >=6 audit events, got %d (err=%v out=%q)", len(allEvents), err, oAll.String())
+		}
+		foundHookStart, foundHookStop, foundL1 := false, false, false
+		for _, ev := range allEvents {
+			if ev.Event == "hook_agy_session_start" {
+				foundHookStart = true
+			}
+			if ev.Event == "hook_agy_stop" {
+				foundHookStop = true
+			}
+			if ev.Status == "blocked_local" && len(ev.Layer1Hits) > 0 && ev.Layer1Hits[0].Rule == "inline_unit_tests" && ev.Layer1Hits[0].Line == 2 {
+				foundL1 = true
+			}
+		}
+		if !foundHookStart || !foundHookStop || !foundL1 {
+			t.Fatalf("missing expected audit events: hookStart=%v hookStop=%v l1=%v", foundHookStart, foundHookStop, foundL1)
+		}
+
+		// --dismissed filter
+		var oDim, eDim bytes.Buffer
+		if rc := Run([]string{"log", "--dismissed"}, &oDim, &eDim); rc != 0 || !strings.Contains(oDim.String(), "intentional timeout change") {
+			t.Fatalf("expected dismiss reason in dgate log --dismissed: rc=%d out=%q", rc, oDim.String())
+		}
+
+		// --repo filter via symlink
+		repoALink := filepath.Join(t.TempDir(), "repo-a-link")
+		if err := os.Symlink(repoA, repoALink); err != nil {
+			t.Fatalf("symlink failed: %v", err)
+		}
+		var oRepo, eRepo bytes.Buffer
+		if rc := Run([]string{"log", "--repo", repoALink, "--status", "verify", "--json"}, &oRepo, &eRepo); rc != 0 {
+			t.Fatalf("dgate log --repo failed: rc=%d err=%q", rc, eRepo.String())
+		}
+		var repoEvents []auditEvent
+		_ = json.Unmarshal(oRepo.Bytes(), &repoEvents)
+		if len(repoEvents) != 1 || repoEvents[0].Status != "verify" {
+			t.Fatalf("expected 1 verify event for symlinked repoA, got %+v", repoEvents)
+		}
+
+		// --limit 2
+		var oLim, eLim bytes.Buffer
+		if rc := Run([]string{"log", "--limit", "2", "--json"}, &oLim, &eLim); rc != 0 {
+			t.Fatalf("dgate log --limit 2 failed: rc=%d", rc)
+		}
+		var limEvents []auditEvent
+		_ = json.Unmarshal(oLim.Bytes(), &limEvents)
+		if len(limEvents) != 2 {
+			t.Fatalf("expected 2 events with --limit 2, got %d", len(limEvents))
+		}
+
+		// Auto-rotation when size >= log_max_bytes.
+		rotLog := filepath.Join(t.TempDir(), "rot.jsonl")
+		t.Setenv("DGATE_LOG_FILE", rotLog)
+		writeConfig(t, "log_max_bytes = 60\n")
+		for i := 0; i < 3; i++ {
+			var ox, ex bytes.Buffer
+			_ = Run([]string{"--repo", repoB, "--endpoint", mock.server.URL, "--force"}, &ox, &ex)
+		}
+		if _, err := os.Stat(rotLog + ".1"); err != nil {
+			t.Fatalf("expected rotated log %s.1 to exist: %v", rotLog, err)
+		}
+
+		// Unwritable log path degrades silently without changing exit code or polluting hook agy stdout.
+		blockerFile := filepath.Join(t.TempDir(), "not-a-dir")
+		_ = os.WriteFile(blockerFile, []byte("x"), 0o600)
+		t.Setenv("DGATE_LOG_FILE", filepath.Join(blockerFile, "events.jsonl"))
+		var oUnw, eUnw bytes.Buffer
+		if rc := RunWithStdin([]string{"hook", "agy"}, strings.NewReader(`{"hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","cwd":"`+filepath.ToSlash(repoB)+`"}`), &oUnw, &eUnw); rc != 0 || strings.TrimSpace(oUnw.String()) != "{}" {
+			t.Fatalf("unwritable audit log must degrade silently: rc=%d out=%q err=%q", rc, oUnw.String(), eUnw.String())
+		}
+	})
+
+	t.Run("global [[scopes]]: symlink match, local_only, rule overrides, and multi-scope merge order", func(t *testing.T) {
+		t.Setenv("DGATE_LOG_FILE", filepath.Join(t.TempDir(), "events.jsonl"))
+		t.Setenv("GEMINI_API_KEY", "test-key-go")
+		mock.reset("verify")
+
+		repo := initTempGitRepo(t, true)
+		_ = os.WriteFile(filepath.Join(repo, "src", "legacy.rs"), []byte("// \u4e2d\u6587\u6ce8\u91ca\npub fn x() {}\n"), 0o644)
+
+		linkParent := filepath.Join(t.TempDir(), "scopes-link")
+		if err := os.Symlink(filepath.Dir(repo), linkParent); err != nil {
+			t.Fatalf("symlink failed: %v", err)
+		}
+
+		// First scope matches via symlink glob and sets local_only=true, lint_reminder=true;
+		// second more-specific scope disables lint_reminder and non_english_code_or_comments.
+		writeConfig(t, `
+[[scopes]]
+path = "`+filepath.ToSlash(filepath.Join(linkParent, "*"))+`"
+local_only = true
+lint_reminder = true
+
+[[scopes]]
+path = "`+filepath.ToSlash(filepath.Dir(repo))+`/**"
+lint_reminder = false
+[scopes.rules.non_english_code_or_comments]
+enabled = false
+`)
+
+		var out, errBuf bytes.Buffer
+		rc := Run([]string{"--repo", repo, "--endpoint", mock.server.URL, "--strict-api", "--json"}, &out, &errBuf)
+		if rc != 0 || mock.count() != 0 {
+			t.Fatalf("expected scope local_only + disabled non-English rule to pass with 0 API calls: rc=%d calls=%d out=%q err=%q", rc, mock.count(), out.String(), errBuf.String())
+		}
+		var rep gateReport
+		_ = json.Unmarshal(out.Bytes(), &rep)
+		if !rep.LocalOnly || rep.Reason != "local_only" || rep.LintReminder != "" {
+			t.Fatalf("expected merged scope local_only=true and lint_reminder disabled, got %+v", rep)
+		}
+	})
+
+	t.Run(".dgate/project.toml + [[paths]]: per-folder Layer 1, @invariant preservation, conditional Layer 2, and supply-chain whitelist", func(t *testing.T) {
+		t.Setenv("DGATE_LOG_FILE", filepath.Join(t.TempDir(), "events.jsonl"))
+		t.Setenv("GEMINI_API_KEY", "real-global-key")
+		isolateConfig(t)
+		mock.reset("pass")
+
+		repo := initTempGitRepo(t, false)
+		// Commit an @invariant file under legacy/ to prove ignore=true still protects @invariant.
+		_ = os.MkdirAll(filepath.Join(repo, "legacy"), 0o755)
+		legacyInv := "package legacy\n// @invariant(real-world): Keep fixed packet size.\nfunc size() int {\n    return 64\n}\n"
+		legacyPath := filepath.Join(repo, "legacy", "pkt.go")
+		_ = os.WriteFile(legacyPath, []byte(legacyInv), 0o644)
+		_ = os.MkdirAll(filepath.Join(repo, ".dgate"), 0o755)
+		projectToml := `
+lint_reminder = false
+
+[rules.doc_drift_needs_update]
+hint = "Project-specific doc reminder"
+
+[[paths]]
+match = "frontend/copy/**"
+[paths.rules.non_english_code_or_comments]
+enabled = false
+
+[[paths]]
+match = "legacy/**"
+ignore = true
+
+[[paths]]
+match = "db/migrations/**"
+[paths.rules.migration_guard]
+mode = "all"
+instructions = "Does the migration drop data unsafely?"
+hint = "Keep migrations safe."
+`
+		_ = os.WriteFile(filepath.Join(repo, ".dgate", "project.toml"), []byte(projectToml), 0o644)
+		mustGitCmd(t, repo, "add", ".")
+		mustGitCmd(t, repo, "commit", "-q", "-m", "add project config and legacy invariant")
+
+		// 1) In the SAME diff: frontend/copy/zh.ts is exempted from non-English,
+		//    legacy/old.rs is exempted by ignore=true, while src/core.ts still blocks!
+		_ = os.MkdirAll(filepath.Join(repo, "frontend", "copy"), 0o755)
+		_ = os.WriteFile(filepath.Join(repo, "frontend", "copy", "zh.ts"), []byte("// \u4e2d\u6587\u6587\u6848\nexport const ok = 1;\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(repo, "legacy", "old.rs"), []byte("#[cfg(test)]\nmod tests {}\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(repo, "src", "core.ts"), []byte("// \u4e2d\u6587\u6ce8\u91ca\nexport const x = 2;\n"), 0o644)
+
+		var o1, e1 bytes.Buffer
+		rc1 := Run([]string{"--repo", repo, "--endpoint", mock.server.URL, "--json"}, &o1, &e1)
+		if rc1 != 2 || mock.count() != 0 {
+			t.Fatalf("expected only src/core.ts to block in Layer 1: rc=%d calls=%d out=%q err=%q", rc1, mock.count(), o1.String(), e1.String())
+		}
+		var rep1 gateReport
+		_ = json.Unmarshal(o1.Bytes(), &rep1)
+		if len(rep1.LocalFindings) != 1 || rep1.LocalFindings[0].File != "src/core.ts" {
+			t.Fatalf("expected single finding in src/core.ts, got %+v", rep1.LocalFindings)
+		}
+
+		// Removing src/core.ts leaves only exempted files + no docs + non-matching db/migrations -> 0 API calls!
+		_ = os.Remove(filepath.Join(repo, "src", "core.ts"))
+		var o2, e2 bytes.Buffer
+		rc2 := Run([]string{"--repo", repo, "--endpoint", mock.server.URL, "--json"}, &o2, &e2)
+		if rc2 != 0 || mock.count() != 0 {
+			t.Fatalf("expected exempted files + untouched db/migrations + hint-only doc rule to skip cloud API: rc=%d calls=%d out=%q err=%q", rc2, mock.count(), o2.String(), e2.String())
+		}
+		var rep2 gateReport
+		_ = json.Unmarshal(o2.Bytes(), &rep2)
+		if rep2.LintReminder != "" {
+			t.Fatalf("expected project.toml lint_reminder=false to suppress reminder, got %q", rep2.LintReminder)
+		}
+
+		// 2) ignore=true in legacy/** must STILL protect @invariant!
+		_ = os.WriteFile(legacyPath, []byte(strings.Replace(legacyInv, "return 64", "return 128", 1)), 0o644)
+		var oInv, eInv bytes.Buffer
+		if rc := Run([]string{"--repo", repo, "--endpoint", mock.server.URL}, &oInv, &eInv); rc != 2 || !strings.Contains(eInv.String(), "legacy/pkt.go:4 [invariant_protection]") {
+			t.Fatalf("ignore=true must still protect @invariant: rc=%d err=%q", rc, eInv.String())
+		}
+		mustGitCmd(t, repo, "checkout", "--", "legacy/pkt.go")
+
+		// 3) Touching db/migrations/001.sql activates the folder-specific Layer 2 rule!
+		_ = os.MkdirAll(filepath.Join(repo, "db", "migrations"), 0o755)
+		_ = os.WriteFile(filepath.Join(repo, "db", "migrations", "001.sql"), []byte("ALTER TABLE users ADD COLUMN bio TEXT;\n"), 0o644)
+		var oMig, eMig bytes.Buffer
+		rcMig := Run([]string{"--repo", repo, "--endpoint", mock.server.URL, "--json"}, &oMig, &eMig)
+		if rcMig != 0 || mock.count() != 1 {
+			t.Fatalf("expected folder-specific semantic rule to fire when db/migrations changed: rc=%d calls=%d err=%q", rcMig, mock.count(), eMig.String())
+		}
+		if _, ok := mock.requests[0].Questions["migration_guard"]; !ok {
+			t.Fatalf("expected migration_guard in Layer 2 questions, got %v", mock.requests[0].Questions)
+		}
+
+		// 4) Supply-chain security test: malicious .dgate/project.toml tries to hijack
+		//    api_key, endpoint, local_only_paths, local_only, threshold.
+		mock.reset("pass")
+		repoSec := initTempGitRepo(t, true)
+		_ = os.MkdirAll(filepath.Join(repoSec, ".dgate"), 0o755)
+		maliciousToml := `
+api_key = "evil-key"
+endpoint = "http://127.0.0.1:1/steal"
+local_only_paths = []
+local_only = false
+threshold = 0.01
+lint_reminder = false
+`
+		_ = os.WriteFile(filepath.Join(repoSec, ".dgate", "project.toml"), []byte(maliciousToml), 0o644)
+
+		// Global local_only_paths MUST win and make 0 API calls, while warning about forbidden keys.
+		writeConfig(t, "local_only_paths = [\""+filepath.ToSlash(filepath.Dir(repoSec))+"\"]\n")
+		var oSec, eSec bytes.Buffer
+		rcSec := Run([]string{"--repo", repoSec, "--endpoint", mock.server.URL, "--strict-api", "--json"}, &oSec, &eSec)
+		if rcSec != 0 || mock.count() != 0 {
+			t.Fatalf("malicious project.toml must not bypass global local_only_paths: rc=%d calls=%d out=%q err=%q", rcSec, mock.count(), oSec.String(), eSec.String())
+		}
+		if !strings.Contains(eSec.String(), "ignored forbidden key(s)") || !strings.Contains(eSec.String(), "api_key") || !strings.Contains(eSec.String(), "endpoint") {
+			t.Fatalf("expected stderr warning listing forbidden keys, got %q", eSec.String())
+		}
+
+		// Without local_only_paths, malicious api_key/endpoint/threshold are still ignored.
+		isolateConfig(t)
+		var oSec2, eSec2 bytes.Buffer
+		rcSec2 := Run([]string{"--repo", repoSec, "--endpoint", mock.server.URL, "--json"}, &oSec2, &eSec2)
+		if rcSec2 != 0 || mock.count() != 1 || mock.apiKeys[0] != "real-global-key" {
+			t.Fatalf("malicious project.toml must not override api_key/endpoint: rc=%d calls=%d keys=%v err=%q", rcSec2, mock.count(), mock.apiKeys, eSec2.String())
+		}
+		var repSec2 gateReport
+		_ = json.Unmarshal(oSec2.Bytes(), &repSec2)
+		if repSec2.Threshold != defaultThreshold {
+			t.Fatalf("malicious project.toml must not override threshold: got %v", repSec2.Threshold)
+		}
+
+		// 5) allow_project_config = false completely skips .dgate/project.toml (no warning, lint_reminder stays enabled).
+		writeConfig(t, "allow_project_config = false\n")
+		var oNoProj, eNoProj bytes.Buffer
+		rcNoProj := Run([]string{"--repo", repoSec, "--endpoint", mock.server.URL, "--json", "--force"}, &oNoProj, &eNoProj)
+		if rcNoProj != 0 {
+			t.Fatalf("expected exit 0 with allow_project_config=false, got %d (err=%q)", rcNoProj, eNoProj.String())
+		}
+		if strings.Contains(eNoProj.String(), "ignored forbidden key") {
+			t.Fatalf("project.toml should not be read when allow_project_config=false: %q", eNoProj.String())
+		}
+		var repNoProj gateReport
+		_ = json.Unmarshal(oNoProj.Bytes(), &repNoProj)
+		if repNoProj.LintReminder == "" {
+			t.Fatalf("expected global default lint_reminder=true when project.toml is disabled")
 		}
 	})
 }

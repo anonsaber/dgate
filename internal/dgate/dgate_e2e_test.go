@@ -1136,5 +1136,37 @@ lint_reminder = false
 		if repNoProj.LintReminder == "" {
 			t.Fatalf("expected global default lint_reminder=true when project.toml is disabled")
 		}
+
+		// 6) P2 boundary cases: XDG_STATE_HOME default path, existing 0644 log chmod 0600,
+		//    and [[paths]] glob patterns (**/*.gen.go, single-level dir/*, packages/*/generated/).
+		xdgDir := filepath.Join(t.TempDir(), "xdg-state")
+		t.Setenv("XDG_STATE_HOME", xdgDir)
+		t.Setenv("DGATE_LOG_FILE", "")
+		isolateConfig(t)
+		xdgLogPath := filepath.Join(xdgDir, "dgate", "events.jsonl")
+		_ = os.MkdirAll(filepath.Dir(xdgLogPath), 0o755)
+		_ = os.WriteFile(xdgLogPath, nil, 0o644)
+
+		var oXDG, eXDG bytes.Buffer
+		if rc := Run([]string{"context"}, &oXDG, &eXDG); rc != 0 {
+			t.Fatalf("expected context exit 0 with XDG_STATE_HOME, got %d (err=%q)", rc, eXDG.String())
+		}
+		infoXDG, err := os.Stat(xdgLogPath)
+		if err != nil || infoXDG.Size() == 0 {
+			t.Fatalf("expected audit log written under XDG_STATE_HOME (%s): err=%v", xdgLogPath, err)
+		}
+		if infoXDG.Mode().Perm() != 0o600 {
+			t.Fatalf("expected pre-existing 0644 log file tightened to 0600, got %o", infoXDG.Mode().Perm())
+		}
+
+		if !matchRepoRelPath("a/b/foo.gen.go", "**/*.gen.go") || matchRepoRelPath("a/b/foo.go", "**/*.gen.go") {
+			t.Fatalf("expected **/*.gen.go glob matching to work")
+		}
+		if !matchRepoRelPath("dir/file.go", "dir/*") || matchRepoRelPath("dir/sub/file.go", "dir/*") {
+			t.Fatalf("expected single-level dir/* glob not to match nested subdirectories")
+		}
+		if !matchRepoRelPath("packages/web/generated/types.ts", "packages/*/generated/") || matchRepoRelPath("packages/web/src/app.ts", "packages/*/generated/") {
+			t.Fatalf("expected wildcard trailing-slash pattern packages/*/generated/ to match recursively")
+		}
 	})
 }

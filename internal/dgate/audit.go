@@ -200,6 +200,7 @@ func appendAuditEvent(s auditSettings, ev auditEvent) {
 	if err != nil {
 		return
 	}
+	_ = f.Chmod(0o600)
 	_, _ = f.Write(raw)
 	_ = f.Close()
 }

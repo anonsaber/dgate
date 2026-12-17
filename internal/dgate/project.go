@@ -145,13 +145,17 @@ func matchRepoRelPath(relPath, rawPattern string) bool {
 		return false
 	}
 
-	// Trailing slash means recursive directory prefix.
+	// Trailing slash means recursive directory match. Normalize wildcard dir
+	// patterns (e.g. "packages/*/generated/") to "/**" so globs still expand.
 	if strings.HasSuffix(pat, "/") {
 		prefix := strings.TrimRight(pat, "/")
 		if prefix == "" {
 			return false
 		}
-		return rel == prefix || strings.HasPrefix(rel, prefix+"/")
+		if !strings.ContainsAny(prefix, "*?[") {
+			return rel == prefix || strings.HasPrefix(rel, prefix+"/")
+		}
+		pat = prefix + "/**"
 	}
 
 	// Plain path without glob metacharacters matches exact file or directory prefix.

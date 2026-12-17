@@ -4,7 +4,7 @@ import (
 	"strings"
 )
 
-const rulesVersion = "v4"
+const rulesVersion = "v5"
 
 type noulCriteria struct {
 	TrueDescription  string `json:"true_description"`
@@ -27,129 +27,73 @@ type userRuleSpec struct {
 }
 
 var defaultRuleHints = map[string]string{
-	"contract_or_api_break":                "Verify public signatures, schemas, protocol constants, and callers remain consistent.",
-	"companion_test_or_script_drift":       "Update companion tests, probes, or helper scripts to match the changed behavior.",
-	"high_severity_logic_or_safety_bug":    "Fix the logic defect, bounds/null handling error, resource leak, or security flaw in the diff.",
-	"inline_or_low_value_tests":            "Prefer meaningful E2E tests; move necessary unit tests into dedicated separate test files instead of inline source blocks.",
-	"non_english_code_or_comments":         "Write all source code identifiers, comments, and docstrings in English.",
-	"undocumented_workaround_or_deviation": "Document intentional non-best-practice workarounds with both an explicit English rationale comment in code and a matching entry in repository docs.",
-	"doc_or_spec_contradiction":            "Align the implementation with the explicit requirements or constants in the repository docs.",
-	"doc_drift_needs_update":               "Update the corresponding repository documentation for changed behavior, flags, or architecture.",
+	"undocumented_workaround_or_deviation": "Document intentional non-standard workarounds with both an inline English @invariant rationale comment in code and a matching entry in repository docs.",
+	"doc_or_spec_contradiction":            "Verify whether the diff contradicts explicit requirements or constants in repository docs, and align or dismiss if intentional.",
+	"doc_drift_needs_update":               "Verify whether changed user-facing behavior, flags, or architecture requires updating the corresponding repository docs.",
 }
 
+var builtinCloudRules = map[string]noulQuestion{
+	"doc_or_spec_contradiction": {
+		Type: "noul",
+		Instructions: "Does the code in GIT DIFF directly contradict an explicit requirement, " +
+			"constant, protocol rule, or invariant stated in the REPOSITORY DOCS section?",
+		Criteria: &noulCriteria{
+			TrueDescription: "The changed code clearly violates a specific rule, constant, format, " +
+				"or invariant explicitly written in the provided repository docs.",
+			FalseDescription: "The code aligns with the provided docs, or the docs do not specify " +
+				"a conflicting constraint for this change.",
+		},
+	},
+	"doc_drift_needs_update": {
+		Type: "noul",
+		Instructions: "Does the GIT DIFF intentionally change documented user-facing behavior, " +
+			"CLI flags, configuration, or architecture without updating the " +
+			"corresponding REPOSITORY DOCS?",
+		Criteria: &noulCriteria{
+			TrueDescription: "A documented flag, behavior, schema, or architecture changed in code " +
+				"while the matching documentation was left outdated.",
+			FalseDescription: "The docs were updated in the diff, or the change is internal and " +
+				"does not make the provided docs inaccurate.",
+		},
+	},
+	"undocumented_workaround_or_deviation": {
+		Type: "noul",
+		Instructions: "Does the GIT DIFF introduce a deliberate workaround, weakened safeguard, " +
+			"or intentional deviation from standard best practices without BOTH an " +
+			"inline English @invariant rationale comment in the code AND a corresponding " +
+			"documentation record explaining why the deviation is necessary?",
+		Criteria: &noulCriteria{
+			TrueDescription: "The diff introduces a non-standard workaround, relaxed check, or deliberate " +
+				"deviation from best practices while missing an inline @invariant rationale " +
+				"comment explaining why, or missing a corresponding repository doc entry.",
+			FalseDescription: "Standard best-practice code, OR an intentional deviation that is clearly " +
+				"justified by both an inline English @invariant rationale comment in code and a " +
+				"matching explanation in repository docs.",
+		},
+	},
+}
+
+// buildQuestions builds the active Layer 2 semantic question set for the given
+// mode ("with_docs" or "no_docs"). Built-in Layer 1 deterministic rule names
+// are ignored here so toggling them in config.toml never triggers cloud calls.
 func buildQuestions(mode string, userRules map[string]userRuleSpec) (map[string]noulQuestion, map[string]string) {
 	hints := make(map[string]string, len(defaultRuleHints))
 	for k, v := range defaultRuleHints {
 		hints[k] = v
 	}
 
-	questions := map[string]noulQuestion{
-		"contract_or_api_break": {
-			Type: "noul",
-			Instructions: "Does the GIT DIFF break an existing public API, function signature, " +
-				"data schema, or wire/protocol contract while leaving callers or " +
-				"dependent code inconsistent?",
-			Criteria: &noulCriteria{
-				TrueDescription: "A concrete breaking change to a signature, schema, constant, or " +
-					"contract where callers/consumers are left incompatible.",
-				FalseDescription: "Backward-compatible change, internal refactor, or all affected " +
-					"callers/consumers are updated consistently.",
-			},
-		},
-		"companion_test_or_script_drift": {
-			Type: "noul",
-			Instructions: "Does the GIT DIFF change behavior, constants, CLI flags, or outputs " +
-				"while leaving companion tests, probes, or helper scripts out of sync " +
-				"or asserting outdated behavior?",
-			Criteria: &noulCriteria{
-				TrueDescription: "Companion tests, probes, or scripts in the provided context now " +
-					"contradict the new code behavior or will fail due to stale expectations.",
-				FalseDescription: "Tests/scripts are updated in sync, or the diff does not invalidate " +
-					"companion tests or scripts.",
-			},
-		},
-		"high_severity_logic_or_safety_bug": {
-			Type: "noul",
-			Instructions: "Does the GIT DIFF introduce a clear, high-severity logic bug, " +
-				"crash/null/bounds failure, resource leak, or security vulnerability " +
-				"(such as hardcoded secrets, injection, or broken auth checks)?",
-			Criteria: &noulCriteria{
-				TrueDescription: "An objectively defective bug or concrete security flaw directly " +
-					"visible in the changed lines.",
-				FalseDescription: "Code style nits, minor refactoring preferences, speculative edge cases, " +
-					"or an intentional workaround explicitly justified in both an inline " +
-					"rationale comment and repository documentation.",
-			},
-		},
-		"inline_or_low_value_tests": {
-			Type: "noul",
-			Instructions: "Does the GIT DIFF add inline unit test blocks inside production source " +
-				"files (instead of putting tests in separate test files) OR add " +
-				"low-value, tautological, or mock-heavy unit tests where meaningful " +
-				"E2E tests or genuinely necessary separated tests should be used?",
-			Criteria: &noulCriteria{
-				TrueDescription: "The diff embeds new inline unit test blocks (e.g., #[cfg(test)] " +
-					"mod tests or in-file test blocks) directly inside production code " +
-					"files, or adds trivial/tautological unit tests with little real value.",
-				FalseDescription: "No new tests are added, OR added tests live in dedicated separate " +
-					"test files and verify real E2E flows or genuinely necessary core logic.",
-			},
-		},
-		"non_english_code_or_comments": {
-			Type: "noul",
-			Instructions: "Does the GIT DIFF introduce non-English source code identifiers, " +
-				"comments, or docstrings inside code files?",
-			Criteria: &noulCriteria{
-				TrueDescription: "Added or modified code files contain comments, docstrings, or " +
-					"identifiers written in a non-English language.",
-				FalseDescription: "All code identifiers, comments, and docstrings in source files are " +
-					"written in English (localized user-facing docs or i18n text assets are fine).",
-			},
-		},
-		"undocumented_workaround_or_deviation": {
-			Type: "noul",
-			Instructions: "Does the GIT DIFF introduce a deliberate workaround, weakened safeguard, " +
-				"or intentional deviation from standard best practices without BOTH an " +
-				"explicit English rationale comment in the code AND a corresponding " +
-				"documentation record explaining why the deviation is necessary?",
-			Criteria: &noulCriteria{
-				TrueDescription: "The diff uses a non-standard workaround, relaxed check, or deliberate " +
-					"deviation from best practices while missing an explicit inline rationale " +
-					"comment explaining why, or missing a corresponding repository doc entry.",
-				FalseDescription: "Standard best-practice code, OR an intentional deviation that is clearly " +
-					"justified by both an explicit English rationale comment in code and a " +
-					"matching explanation in repository docs.",
-			},
-		},
-	}
-
+	questions := make(map[string]noulQuestion)
 	if mode == "with_docs" {
-		questions["doc_or_spec_contradiction"] = noulQuestion{
-			Type: "noul",
-			Instructions: "Does the code in GIT DIFF directly contradict an explicit requirement, " +
-				"constant, protocol rule, or invariant stated in the REPOSITORY DOCS section?",
-			Criteria: &noulCriteria{
-				TrueDescription: "The changed code clearly violates a specific rule, constant, format, " +
-					"or invariant explicitly written in the provided repository docs.",
-				FalseDescription: "The code aligns with the provided docs, or the docs do not specify " +
-					"a conflicting constraint for this change.",
-			},
-		}
-		questions["doc_drift_needs_update"] = noulQuestion{
-			Type: "noul",
-			Instructions: "Does the GIT DIFF intentionally change documented user-facing behavior, " +
-				"CLI flags, configuration, or architecture without updating the " +
-				"corresponding REPOSITORY DOCS?",
-			Criteria: &noulCriteria{
-				TrueDescription: "A documented flag, behavior, schema, or architecture changed in code " +
-					"while the matching documentation was left outdated.",
-				FalseDescription: "The docs were updated in the diff, or the change is internal and " +
-					"does not make the provided docs inaccurate.",
-			},
+		for k, q := range builtinCloudRules {
+			questions[k] = q
 		}
 	}
 
 	for qid, spec := range userRules {
+		// Layer 1 local rules are evaluated deterministically before Layer 2.
+		if localRuleNames[qid] {
+			continue
+		}
 		if spec.Enabled != nil && !*spec.Enabled {
 			delete(questions, qid)
 			continue
@@ -159,12 +103,24 @@ func buildQuestions(mode string, userRules map[string]userRuleSpec) (map[string]
 			ruleMode = "all"
 		}
 		if ruleMode != "all" && ruleMode != mode {
+			// If a built-in cloud rule is explicitly narrowed away from this mode, remove it.
+			delete(questions, qid)
 			continue
 		}
+
 		instr := strings.TrimSpace(spec.Instructions)
 		if instr == "" {
+			// Allow opting a built-in cloud rule into another mode (e.g. mode = "all")
+			// without restating its instructions.
+			if builtin, ok := builtinCloudRules[qid]; ok {
+				questions[qid] = builtin
+				if strings.TrimSpace(spec.Hint) != "" {
+					hints[qid] = strings.TrimSpace(spec.Hint)
+				}
+			}
 			continue
 		}
+
 		q := noulQuestion{
 			Type:         "noul",
 			Instructions: instr,

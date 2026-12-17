@@ -50,7 +50,6 @@ type cacheEntry struct {
 	Status string  `json:"status"`
 	Reason string  `json:"reason,omitempty"`
 	Blocks int     `json:"blocks,omitempty"`
-	Asks   int     `json:"asks,omitempty"`
 	TS     float64 `json:"ts"`
 }
 

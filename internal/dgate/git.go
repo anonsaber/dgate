@@ -243,9 +243,10 @@ func collectDiff(repo, revRange string, stagedOnly bool) (string, []string, erro
 					continue
 				}
 				keptFiles = append(keptFiles, rel)
-				lines := strings.Split(string(raw), "\n")
+				content := strings.TrimSuffix(string(raw), "\n")
+				lines := strings.Split(content, "\n")
 				var b strings.Builder
-				fmt.Fprintf(&b, "diff --git a/%s b/%s\nnew file\n--- /dev/null\n+++ b/%s\n", rel, rel, rel)
+				fmt.Fprintf(&b, "diff --git a/%s b/%s\nnew file\n--- /dev/null\n+++ b/%s\n@@ -0,0 +1,%d @@\n", rel, rel, rel, len(lines))
 				for _, ln := range lines {
 					b.WriteByte('+')
 					b.WriteString(ln)
@@ -446,102 +447,42 @@ func rankAndExtractDocs(repo string, docRels []string, keywords map[string]bool,
 	return strings.TrimSpace(strings.Join(blocks, "\n")), usedDocs
 }
 
-func sniffCompanionContext(repo string, changedFiles []string, keywords map[string]bool, maxTokens int) (string, []string) {
-	if maxTokens <= 0 || len(changedFiles) == 0 {
-		return "", nil
-	}
-	changedSet := map[string]bool{}
-	var stems []string
-	for _, f := range changedFiles {
-		changedSet[f] = true
-		base := filepath.Base(f)
-		stem := strings.TrimSuffix(base, filepath.Ext(base))
-		if len(stem) >= 3 {
-			stems = append(stems, strings.ToLower(stem))
+// readBaseFile returns the file content at the base revision for the active
+// diff mode so Layer 1 can inspect @invariant blocks even when the marker line
+// sits outside the 3-line unified diff context.
+func readBaseFile(repo, revRange string, stagedOnly bool, relPath string) (string, bool) {
+	baseRev := "HEAD"
+	if revRange != "" {
+		if idx := strings.Index(revRange, "..."); idx >= 0 {
+			left := strings.TrimSpace(revRange[:idx])
+			right := strings.TrimSpace(revRange[idx+3:])
+			if left == "" {
+				left = "HEAD"
+			}
+			if right == "" {
+				right = "HEAD"
+			}
+			rc, out, _ := runGit(repo, "merge-base", left, right)
+			if rc == 0 && strings.TrimSpace(out) != "" {
+				baseRev = strings.TrimSpace(out)
+			} else {
+				baseRev = left
+			}
+		} else if idx := strings.Index(revRange, ".."); idx >= 0 {
+			left := strings.TrimSpace(revRange[:idx])
+			if left != "" {
+				baseRev = left
+			}
+		} else {
+			baseRev = strings.TrimSpace(revRange)
 		}
 	}
-
-	rc, out, _ := runGit(repo, "ls-files")
+	_ = stagedOnly
+	rc, out, _ := runGit(repo, "show", baseRev+":"+filepath.ToSlash(relPath))
 	if rc != 0 {
-		return "", nil
+		return "", false
 	}
-
-	type candidate struct {
-		score int
-		rel   string
-	}
-	markers := []string{"test", "spec", "probe", "verify", "check", "script"}
-	var cands []candidate
-	for _, rel := range splitNonEmptyLines(out) {
-		if changedSet[rel] || isNoisePath(rel) {
-			continue
-		}
-		if docExtensions[strings.ToLower(filepath.Ext(rel))] {
-			continue
-		}
-		low := strings.ToLower(rel)
-		isTestOrScript := false
-		for _, m := range markers {
-			if strings.Contains(low, m) {
-				isTestOrScript = true
-				break
-			}
-		}
-		stemHit := false
-		for _, s := range stems {
-			if strings.Contains(low, s) {
-				stemHit = true
-				break
-			}
-		}
-		switch {
-		case stemHit && isTestOrScript:
-			cands = append(cands, candidate{score: 5, rel: rel})
-		case stemHit:
-			cands = append(cands, candidate{score: 3, rel: rel})
-		case isTestOrScript:
-			for kw := range keywords {
-				if strings.Contains(low, kw) {
-					cands = append(cands, candidate{score: 2, rel: rel})
-					break
-				}
-			}
-		}
-	}
-	sort.SliceStable(cands, func(i, j int) bool { return cands[i].score > cands[j].score })
-
-	var blocks []string
-	var usedFiles []string
-	usedTokens := 0
-	limit := 4
-	if len(cands) < limit {
-		limit = len(cands)
-	}
-	for _, c := range cands[:limit] {
-		full := filepath.Join(repo, filepath.FromSlash(c.rel))
-		info, err := os.Stat(full)
-		if err != nil || info.IsDir() || info.Size() > 64000 {
-			continue
-		}
-		raw, err := os.ReadFile(full)
-		if err != nil {
-			continue
-		}
-		remaining := maxTokens - usedTokens
-		if remaining < 150 {
-			break
-		}
-		block := fmt.Sprintf("### COMPANION FILE: %s\n%s\n", c.rel, string(raw))
-		est := estimateTokens(block)
-		if est > remaining {
-			block = truncateToTokens(block, remaining)
-			est = estimateTokens(block)
-		}
-		blocks = append(blocks, block)
-		usedFiles = append(usedFiles, c.rel)
-		usedTokens += est
-	}
-	return strings.TrimSpace(strings.Join(blocks, "\n")), usedFiles
+	return out, true
 }
 
 func detectLintReminder(repo string, changedFiles []string) string {

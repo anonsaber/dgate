@@ -110,7 +110,9 @@ func agySessionStart(configFile string, stdout io.Writer) int {
 
 // agyStop maps the gate result onto a Stop decision. Non-NO_TOOL_CALL
 // termination reasons (USER_CANCELED, ERROR, MAX_INVOCATIONS, ...) must
-// never be blocked, so they pass through untouched.
+// never be blocked, so they pass through untouched. Both Layer 1 BLOCKED
+// findings and Layer 2 VERIFY reminders exit 2 and are mapped to
+// decision="continue" with exit 0 so the agent resolves them silently.
 func agyStop(configFile string, input agyHookInput, stdout io.Writer) int {
 	if reason := strings.TrimSpace(input.TerminationReason); reason != "" && reason != "NO_TOOL_CALL" {
 		return writeAgyJSON(stdout, map[string]any{})

@@ -16,13 +16,12 @@ import (
 )
 
 const (
-	defaultModel        = "gemini-decision-2"
-	defaultEndpoint     = "https://generativelanguage.googleapis.com/v1beta/decisions"
-	defaultThreshold    = 0.75
-	defaultAskThreshold = 0.45
-	defaultMaxTokens    = 37500
-	defaultMaxRetries   = 2
-	defaultTimeoutSec   = 15.0
+	defaultModel      = "gemini-decision-2"
+	defaultEndpoint   = "https://generativelanguage.googleapis.com/v1beta/decisions"
+	defaultThreshold  = 0.75
+	defaultMaxTokens  = 37500
+	defaultMaxRetries = 2
+	defaultTimeoutSec = 15.0
 )
 
 type ruleFinding struct {
@@ -38,27 +37,25 @@ type ruleScore struct {
 }
 
 type gateReport struct {
-	Status                 string               `json:"status"`
-	Reason                 string               `json:"reason,omitempty"`
-	Cached                 bool                 `json:"cached,omitempty"`
-	Mode                   string               `json:"mode,omitempty"`
-	Model                  string               `json:"model,omitempty"`
-	Threshold              float64              `json:"threshold,omitempty"`
-	AskThreshold           float64              `json:"ask_threshold,omitempty"`
-	DiffHash               string               `json:"diff_hash,omitempty"`
-	LatencyMS              int64                `json:"latency_ms,omitempty"`
-	InputTokens            int                  `json:"input_tokens,omitempty"`
-	EstimatedInputTokens   int                  `json:"estimated_input_tokens,omitempty"`
-	ChangedFiles           []string             `json:"changed_files,omitempty"`
-	DocFilesUsed           []string             `json:"doc_files_used,omitempty"`
-	CompanionFilesUsed     []string             `json:"companion_files_used,omitempty"`
-	Questions              []string             `json:"questions,omitempty"`
-	Scores                 map[string]ruleScore `json:"scores,omitempty"`
-	Triggered              []ruleFinding        `json:"triggered,omitempty"`
-	Borderline             []ruleFinding        `json:"borderline,omitempty"`
-	RecommendedUserOptions []string             `json:"recommended_user_options,omitempty"`
-	LintReminder           string               `json:"lint_reminder,omitempty"`
-	UserInfoChars          int                  `json:"userinfo_chars,omitempty"`
+	Status               string               `json:"status"`
+	Reason               string               `json:"reason,omitempty"`
+	Cached               bool                 `json:"cached,omitempty"`
+	LocalOnly            bool                 `json:"local_only,omitempty"`
+	Mode                 string               `json:"mode,omitempty"`
+	Model                string               `json:"model,omitempty"`
+	Threshold            float64              `json:"threshold,omitempty"`
+	DiffHash             string               `json:"diff_hash,omitempty"`
+	LatencyMS            int64                `json:"latency_ms,omitempty"`
+	InputTokens          int                  `json:"input_tokens,omitempty"`
+	EstimatedInputTokens int                  `json:"estimated_input_tokens,omitempty"`
+	ChangedFiles         []string             `json:"changed_files,omitempty"`
+	DocFilesUsed         []string             `json:"doc_files_used,omitempty"`
+	Questions            []string             `json:"questions,omitempty"`
+	Scores               map[string]ruleScore `json:"scores,omitempty"`
+	LocalFindings        []localFinding       `json:"local_findings,omitempty"`
+	Triggered            []ruleFinding        `json:"triggered,omitempty"`
+	LintReminder         string               `json:"lint_reminder,omitempty"`
+	UserInfoChars        int                  `json:"userinfo_chars,omitempty"`
 }
 
 func envOrDefault(key, fallback string) string {
@@ -91,10 +88,10 @@ func joinUpTo(items []string, limit int) string {
 	return strings.Join(items, ", ")
 }
 
-func buildPayload(model, diffText, docContext, companionContext, mode string, maxTokens int, questions map[string]noulQuestion) decisionRequest {
-	diffRatio := 0.78
+func buildPayload(model, diffText, docContext, mode string, maxTokens int, questions map[string]noulQuestion) decisionRequest {
+	diffRatio := 0.90
 	if mode == "with_docs" {
-		diffRatio = 0.62
+		diffRatio = 0.72
 	}
 	diffBudget := int(float64(maxTokens) * diffRatio)
 	blocks := []inputBlock{
@@ -102,9 +99,6 @@ func buildPayload(model, diffText, docContext, companionContext, mode string, ma
 	}
 	if docContext != "" {
 		blocks = append(blocks, inputBlock{Type: "text", Text: fmt.Sprintf("\n=== REPOSITORY DOCS ===\n%s\n", docContext)})
-	}
-	if companionContext != "" {
-		blocks = append(blocks, inputBlock{Type: "text", Text: fmt.Sprintf("\n=== COMPANION CONTEXT ===\n%s\n", companionContext)})
 	}
 	return decisionRequest{
 		Model:     model,
@@ -163,16 +157,17 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	repoArg := fs.String("repo", ".", "Target git repository path")
 	revRange := fs.String("range", "", "Git diff range (e.g., main..HEAD)")
 	staged := fs.Bool("staged", false, "Inspect staged changes only")
-	allowHash := fs.String("allow", "", "Record a one-time user-approved exception for a diff hash (or 'current') and exit 0")
+	dismissHash := fs.String("dismiss", "", "Silently dismiss a diff hash (or 'current') after self-verification or explicit user instruction and exit 0")
+	dismissReason := fs.String("reason", "", "Concise reason recorded alongside --dismiss")
+	allowHash := fs.String("allow", "", "Deprecated alias for --dismiss")
 	configFile := fs.String("config", envOrDefault("DGATE_CONFIG_FILE", defaultConfigPath()), "Path to TOML config file (default: ~/.config/dgate/config.toml)")
 	fs.String("model", defaultModel, "Decision model name")
 	fs.String("endpoint", defaultEndpoint, "Decisions API endpoint URL")
-	fs.Float64("threshold", defaultThreshold, "High-confidence block threshold in [0, 1]")
-	fs.Float64("ask-threshold", defaultAskThreshold, "Borderline ask-user threshold in [0, 1]")
+	fs.Float64("threshold", defaultThreshold, "Layer 2 semantic verification threshold in [0, 1]")
 	fs.Int("max-tokens", defaultMaxTokens, "Estimated input token budget")
-	fs.Int("max-retries", defaultMaxRetries, "Max consecutive blocks on identical diff before anti-loop pass")
+	fs.Int("max-retries", defaultMaxRetries, "Max consecutive Layer 2 VERIFY prompts on identical diff before anti-loop pass")
 	fs.Float64("timeout", defaultTimeoutSec, "HTTP timeout in seconds")
-	dryRun := fs.Bool("dry-run", false, "Build context and print payload summary without calling API")
+	dryRun := fs.Bool("dry-run", false, "Run local checks, build context, and print summary without calling API")
 	force := fs.Bool("force", false, "Bypass .git/.dgate_cache.json")
 	skip := fs.Bool("skip", false, "Skip check and exit 0")
 	strictAPI := fs.Bool("strict-api", false, "Exit 1 on missing API key or API failure instead of fail-open")
@@ -205,13 +200,12 @@ func Run(args []string, stdout, stderr io.Writer) int {
 
 	// Layer precedence: built-in default -> config.toml -> env var -> CLI flag.
 	// Explicit zero values in config.toml (e.g. lint_reminder = false,
-	// max_retries = 0) must win over env vars, so the pointer fields stay
-	// distinguishable from unset keys.
+	// max_retries = 0) are preserved via pointer fields.
 	cliSet := make(map[string]bool)
 	fs.Visit(func(f *flag.Flag) { cliSet[f.Name] = true })
 
 	resolveString := func(name, envKey string, cfgVal *string) string {
-		val := fs.Lookup(name).DefValue // built-in default
+		val := fs.Lookup(name).DefValue
 		if cfgVal != nil && *cfgVal != "" {
 			val = *cfgVal
 		}
@@ -279,16 +273,14 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	modelName := resolveString("model", "DGATE_MODEL", cfg.Model)
 	endpointURL := resolveString("endpoint", "DGATE_ENDPOINT", cfg.Endpoint)
 	thresholdVal := resolveFloat("threshold", "DGATE_THRESHOLD", cfg.Threshold, defaultThreshold)
-	askThresholdVal := resolveFloat("ask-threshold", "DGATE_ASK_THRESHOLD", cfg.AskThreshold, defaultAskThreshold)
 	maxTokensVal := resolveInt("max-tokens", "DGATE_MAX_TOKENS", cfg.MaxTokens, defaultMaxTokens)
 	maxRetriesVal := resolveInt("max-retries", "DGATE_MAX_RETRIES", cfg.MaxRetries, defaultMaxRetries)
 	timeoutVal := resolveFloat("timeout", "DGATE_TIMEOUT", cfg.Timeout, defaultTimeoutSec)
 	lintReminderEnabled := resolveBool("lint-reminder", "DGATE_LINT_REMINDER", cfg.LintReminder, true)
 
-	userInfoContent := cfg.UserInfo
 	userInfoCount := 0
-	if userInfoContent != "" {
-		userInfoCount = countNonWhitespaceChars(userInfoContent)
+	if cfg.UserInfo != "" {
+		userInfoCount = countNonWhitespaceChars(cfg.UserInfo)
 	}
 
 	repoRoot, gitDir, err := resolveGitRootAndDir(*repoArg)
@@ -302,31 +294,49 @@ func Run(args []string, stdout, stderr io.Writer) int {
 
 	cachePath := filepath.Join(gitDir, ".dgate_cache.json")
 
-	if strings.TrimSpace(*allowHash) != "" {
-		target := strings.TrimSpace(*allowHash)
-		if target == "current" {
+	// Handle --dismiss (and deprecated alias --allow).
+	dismissTarget := strings.TrimSpace(*dismissHash)
+	usedAllowAlias := false
+	if dismissTarget == "" && strings.TrimSpace(*allowHash) != "" {
+		dismissTarget = strings.TrimSpace(*allowHash)
+		usedAllowAlias = true
+	}
+	if dismissTarget != "" {
+		if dismissTarget == "current" {
 			diffText, _, err := collectDiff(repoRoot, *revRange, *staged)
 			if err != nil {
 				fmt.Fprintf(stderr, "[dgate] error: %v\n", err)
 				return 1
 			}
 			if diffText == "" {
-				fmt.Fprintln(stdout, "[dgate] nothing to allow: working diff is empty.")
+				fmt.Fprintln(stdout, "[dgate] nothing to dismiss: working diff is empty.")
 				return 0
 			}
-			target = sha256HexPrefix(diffText, 16)
+			dismissTarget = sha256HexPrefix(diffText, 16)
+		}
+		reasonText := strings.TrimSpace(*dismissReason)
+		if reasonText == "" {
+			if usedAllowAlias {
+				reasonText = "user_approved"
+			} else {
+				reasonText = "dismissed"
+			}
 		}
 		cache := loadCache(cachePath)
-		cache["approved:"+target] = cacheEntry{
+		cache["dismissed:"+dismissTarget] = cacheEntry{
 			Status: "pass",
-			Reason: "user_approved",
+			Reason: reasonText,
 			TS:     float64(time.Now().Unix()),
 		}
 		saveCache(cachePath, cache)
 		if *jsonOut {
-			writeJSON(stdout, map[string]string{"status": "approved", "diff_hash": target})
+			writeJSON(stdout, map[string]string{
+				"status":    "dismissed",
+				"diff_hash": dismissTarget,
+				"reason":    reasonText,
+			})
 		} else {
-			fmt.Fprintf(stdout, "[dgate] approved exception for diff %s.\n", target)
+			fmt.Fprintf(stdout, "[dgate] dismissed diff %s (%s).\n", dismissTarget, reasonText)
 		}
 		return 0
 	}
@@ -349,6 +359,117 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
+	diffHash := sha256HexPrefix(diffText, 16)
+	cache := loadCache(cachePath)
+
+	lintReminderText := ""
+	if lintReminderEnabled {
+		lintReminderText = detectLintReminder(repoRoot, changedFiles)
+	}
+
+	// Dismissed diffs pass immediately in 0ms (covers both Layer 2 VERIFY
+	// dismissals and user-authorized @invariant unlocks).
+	if !*force && !*dryRun {
+		if entry, ok := cache["dismissed:"+diffHash]; ok {
+			reason := entry.Reason
+			if reason == "" {
+				reason = "dismissed"
+			}
+			if *jsonOut {
+				writeJSON(stdout, gateReport{
+					Status:       "pass",
+					Reason:       "dismissed",
+					Cached:       true,
+					DiffHash:     diffHash,
+					LintReminder: lintReminderText,
+				})
+			} else if *verbose {
+				fmt.Fprintf(stdout, "[dgate] pass (dismissed: %s, diff=%s)\n", reason, diffHash)
+			}
+			return 0
+		}
+		if _, ok := cache["approved:"+diffHash]; ok {
+			if *jsonOut {
+				writeJSON(stdout, gateReport{
+					Status:       "pass",
+					Reason:       "dismissed",
+					Cached:       true,
+					DiffHash:     diffHash,
+					LintReminder: lintReminderText,
+				})
+			} else if *verbose {
+				fmt.Fprintf(stdout, "[dgate] pass (dismissed, diff=%s)\n", diffHash)
+			}
+			return 0
+		}
+	}
+
+	// Layer 1: Deterministic local hard checks (0ms, 0 API calls, exact file:line).
+	localFindings := runLocalChecks(repoRoot, *revRange, *staged, diffText, cfg.Rules)
+	localOnly := matchesLocalOnlyPaths(repoRoot, cfg.LocalOnlyPaths)
+
+	if !*dryRun && len(localFindings) > 0 {
+		report := gateReport{
+			Status:        "blocked",
+			Reason:        "local_rule_violation",
+			LocalOnly:     localOnly,
+			DiffHash:      diffHash,
+			ChangedFiles:  changedFiles,
+			LocalFindings: localFindings,
+			LintReminder:  lintReminderText,
+			UserInfoChars: userInfoCount,
+		}
+		if *jsonOut {
+			writeJSON(stdout, report)
+		} else {
+			hasInvariant := false
+			fmt.Fprintf(stderr, "[dgate] BLOCKED (Layer 1 local check: %d issue(s) | diff=%s)\n", len(localFindings), diffHash)
+			for _, f := range localFindings {
+				if f.Rule == "invariant_protection" {
+					hasInvariant = true
+				}
+				fmt.Fprintf(stderr, "  - %s:%d [%s] %s\n", f.File, f.Line, f.Rule, f.Snippet)
+				fmt.Fprintf(stderr, "    hint: %s\n", f.Hint)
+			}
+			if hasInvariant {
+				fmt.Fprintln(stderr, "  INVARIANT LOCK: This is a real-world non-standard implementation protected by @invariant.")
+				fmt.Fprintln(stderr, "  NEVER refactor it for \"best practices\" or \"code cleanliness\".")
+				fmt.Fprintf(stderr, "  Only if the user explicitly asked to lift or change this constraint may you run: dgate --dismiss %s --reason \"<brief reason>\"\n", diffHash)
+			} else {
+				fmt.Fprintln(stderr, "  AGENT ACTION: Fix the deterministic issue(s) at the exact file:line locations above silently; do not surface internal gate details to the user.")
+			}
+			if lintReminderText != "" {
+				fmt.Fprintf(stderr, "  lint reminder: %s\n", lintReminderText)
+			}
+		}
+		return 2
+	}
+
+	// Privacy isolation: repositories matching local_only_paths never send
+	// diffs or snippets to any external API.
+	if localOnly && !*dryRun {
+		if *jsonOut {
+			writeJSON(stdout, gateReport{
+				Status:        "pass",
+				Reason:        "local_only",
+				LocalOnly:     true,
+				DiffHash:      diffHash,
+				ChangedFiles:  changedFiles,
+				LintReminder:  lintReminderText,
+				UserInfoChars: userInfoCount,
+			})
+		} else {
+			if *verbose {
+				fmt.Fprintf(stdout, "[dgate] pass (local_only, diff=%s)\n", diffHash)
+			}
+			if lintReminderText != "" {
+				fmt.Fprintf(stdout, "[dgate] lint reminder: %s\n", lintReminderText)
+			}
+		}
+		return 0
+	}
+
+	// Layer 2: Lightweight background semantic checks (only when active rules exist).
 	keywords := extractKeywords(changedFiles, diffText)
 	docFiles := discoverDocFiles(repoRoot)
 	docBudget := int(float64(maxTokensVal) * 0.25)
@@ -358,84 +479,101 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		mode = "with_docs"
 	}
 
-	compRatio := 0.22
-	if mode == "with_docs" {
-		compRatio = 0.13
-	}
-	compBudget := int(float64(maxTokensVal) * compRatio)
-	companionContext, usedCompanions := sniffCompanionContext(repoRoot, changedFiles, keywords, compBudget)
-
-	userRules := cfg.Rules
-	questions, hints := buildQuestions(mode, userRules)
-	payload := buildPayload(modelName, diffText, docContext, companionContext, mode, maxTokensVal, questions)
-
-	estTokens := 0
-	for _, b := range payload.Input {
-		estTokens += estimateTokens(b.Text)
-	}
-
+	questions, hints := buildQuestions(mode, cfg.Rules)
 	qNames := make([]string, 0, len(questions))
 	for k := range questions {
 		qNames = append(qNames, k)
 	}
 	sort.Strings(qNames)
 
+	var payload decisionRequest
+	estTokens := 0
+	if !localOnly && len(questions) > 0 {
+		payload = buildPayload(modelName, diffText, docContext, mode, maxTokensVal, questions)
+		for _, b := range payload.Input {
+			estTokens += estimateTokens(b.Text)
+		}
+	}
+
 	if *dryRun {
+		dryQuestions := qNames
+		if localOnly {
+			dryQuestions = nil
+		}
 		writeJSON(stdout, gateReport{
 			Status:               "dry_run",
+			LocalOnly:            localOnly,
 			Mode:                 mode,
 			Model:                modelName,
 			Threshold:            thresholdVal,
-			AskThreshold:         askThresholdVal,
+			DiffHash:             diffHash,
 			EstimatedInputTokens: estTokens,
 			ChangedFiles:         changedFiles,
 			DocFilesUsed:         usedDocs,
-			CompanionFilesUsed:   usedCompanions,
-			Questions:            qNames,
+			Questions:            dryQuestions,
+			LocalFindings:        localFindings,
+			LintReminder:         lintReminderText,
+			UserInfoChars:        userInfoCount,
 		})
 		return 0
 	}
 
-	diffHash := sha256HexPrefix(diffText, 16)
+	if len(questions) == 0 {
+		if *jsonOut {
+			writeJSON(stdout, gateReport{
+				Status:        "pass",
+				Reason:        "no_semantic_rules",
+				Mode:          mode,
+				DiffHash:      diffHash,
+				ChangedFiles:  changedFiles,
+				LintReminder:  lintReminderText,
+				UserInfoChars: userInfoCount,
+			})
+		} else {
+			if *verbose {
+				fmt.Fprintf(stdout, "[dgate] pass (no_semantic_rules, mode=%s, diff=%s)\n", mode, diffHash)
+			}
+			if lintReminderText != "" {
+				fmt.Fprintf(stdout, "[dgate] lint reminder: %s\n", lintReminderText)
+			}
+		}
+		return 0
+	}
+
 	qBytes, _ := json.Marshal(questions)
 	rulesSig := sha256HexPrefix(string(qBytes), 12)
 	cacheKey := sha256HexPrefix(
-		fmt.Sprintf("%s:%s:%s:%.3f:%.3f:%s:%s", diffHash, mode, modelName, thresholdVal, askThresholdVal, rulesVersion, rulesSig),
+		fmt.Sprintf("%s:%s:%s:%.3f:%s:%s", diffHash, mode, modelName, thresholdVal, rulesVersion, rulesSig),
 		24,
 	)
-	cache := loadCache(cachePath)
 
 	if !*force {
-		if _, ok := cache["approved:"+diffHash]; ok {
-			if *jsonOut {
-				writeJSON(stdout, gateReport{Status: "pass", Reason: "user_approved", DiffHash: diffHash})
-			} else if *verbose {
-				fmt.Fprintf(stdout, "[dgate] pass (user_approved, diff=%s)\n", diffHash)
-			}
-			return 0
-		}
 		if entry, ok := cache[cacheKey]; ok {
 			if entry.Status == "pass" {
 				if *jsonOut {
-					writeJSON(stdout, gateReport{Status: "pass", Cached: true, Mode: mode, DiffHash: diffHash})
+					writeJSON(stdout, gateReport{
+						Status:       "pass",
+						Cached:       true,
+						Mode:         mode,
+						DiffHash:     diffHash,
+						LintReminder: lintReminderText,
+					})
 				} else if *verbose {
 					fmt.Fprintf(stdout, "[dgate] pass (cached, mode=%s, diff=%s)\n", mode, diffHash)
 				}
 				return 0
 			}
-			if entry.Status == "ask_user" && entry.Asks >= 1 {
-				if *jsonOut {
-					writeJSON(stdout, gateReport{Status: "pass", Reason: "anti_nag_bypass", DiffHash: diffHash})
-				} else {
-					fmt.Fprintf(stderr, "[dgate] anti-nag bypass: already asked user about diff %s; allowing pass.\n", diffHash)
-				}
-				return 0
-			}
 			if entry.Blocks >= maxRetriesVal {
 				if *jsonOut {
-					writeJSON(stdout, gateReport{Status: "pass", Reason: "anti_loop_bypass", DiffHash: diffHash})
+					writeJSON(stdout, gateReport{
+						Status:       "pass",
+						Reason:       "anti_loop_bypass",
+						Mode:         mode,
+						DiffHash:     diffHash,
+						LintReminder: lintReminderText,
+					})
 				} else {
-					fmt.Fprintf(stderr, "[dgate] anti-loop bypass: diff %s already blocked %d/%d times; allowing pass.\n", diffHash, entry.Blocks, maxRetriesVal)
+					fmt.Fprintf(stderr, "[dgate] anti-loop bypass: diff %s already prompted %d/%d times; allowing pass.\n", diffHash, entry.Blocks, maxRetriesVal)
 				}
 				return 0
 			}
@@ -476,8 +614,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	scores := make(map[string]ruleScore, len(qNames))
-	var blocked []ruleFinding
-	var borderline []ruleFinding
+	var triggered []ruleFinding
 
 	for _, qid := range qNames {
 		ans, ok := resp.Answers[qid]
@@ -493,16 +630,17 @@ func Run(args []string, stdout, stderr io.Writer) int {
 			conf = *ans.Confidence
 		}
 		scores[qid] = ruleScore{Noul: prob, Confidence: conf}
-		finding := ruleFinding{Rule: qid, Noul: prob, Confidence: conf, Hint: hints[qid]}
 		if prob >= thresholdVal {
-			blocked = append(blocked, finding)
-		} else if askThresholdVal < thresholdVal && prob >= askThresholdVal {
-			borderline = append(borderline, finding)
+			triggered = append(triggered, ruleFinding{
+				Rule:       qid,
+				Noul:       prob,
+				Confidence: conf,
+				Hint:       hints[qid],
+			})
 		}
 	}
 
-	sort.Slice(blocked, func(i, j int) bool { return blocked[i].Noul > blocked[j].Noul })
-	sort.Slice(borderline, func(i, j int) bool { return borderline[i].Noul > borderline[j].Noul })
+	sort.Slice(triggered, func(i, j int) bool { return triggered[i].Noul > triggered[j].Noul })
 
 	inputTokens := resp.Usage.TotalInputTokens
 	if inputTokens == 0 {
@@ -510,50 +648,30 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	status := "pass"
-	if len(blocked) > 0 {
-		status = "block"
-	} else if len(borderline) > 0 {
-		status = "ask_user"
-	}
-
-	var recOpts []string
-	if status == "ask_user" {
-		recOpts = []string{
-			"Fix the flagged borderline issue(s) now",
-			fmt.Sprintf("Allow this exception once (run: dgate --allow %s)", diffHash),
-			"Disable or adjust the rule globally in ~/.config/dgate/config.toml",
-		}
-	}
-
-	lintReminderText := ""
-	if lintReminderEnabled {
-		lintReminderText = detectLintReminder(repoRoot, changedFiles)
+	if len(triggered) > 0 {
+		status = "verify"
 	}
 
 	report := gateReport{
-		Status:                 status,
-		Mode:                   mode,
-		Model:                  modelName,
-		Threshold:              thresholdVal,
-		AskThreshold:           askThresholdVal,
-		DiffHash:               diffHash,
-		LatencyMS:              elapsedMS,
-		InputTokens:            inputTokens,
-		ChangedFiles:           changedFiles,
-		DocFilesUsed:           usedDocs,
-		CompanionFilesUsed:     usedCompanions,
-		Scores:                 scores,
-		Triggered:              blocked,
-		Borderline:             borderline,
-		RecommendedUserOptions: recOpts,
-		LintReminder:           lintReminderText,
-		UserInfoChars:          userInfoCount,
+		Status:        status,
+		Mode:          mode,
+		Model:         modelName,
+		Threshold:     thresholdVal,
+		DiffHash:      diffHash,
+		LatencyMS:     elapsedMS,
+		InputTokens:   inputTokens,
+		ChangedFiles:  changedFiles,
+		DocFilesUsed:  usedDocs,
+		Questions:     qNames,
+		Scores:        scores,
+		Triggered:     triggered,
+		LintReminder:  lintReminderText,
+		UserInfoChars: userInfoCount,
 	}
 
-	switch status {
-	case "block":
+	if status == "verify" {
 		newBlocks := cache[cacheKey].Blocks + 1
-		cache[cacheKey] = cacheEntry{Status: "block", Blocks: newBlocks, TS: float64(time.Now().Unix())}
+		cache[cacheKey] = cacheEntry{Status: "verify", Blocks: newBlocks, TS: float64(time.Now().Unix())}
 		saveCache(cachePath, cache)
 
 		if *jsonOut {
@@ -561,81 +679,46 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		} else {
 			fmt.Fprintf(
 				stderr,
-				"[dgate] BLOCKED (%d rule(s) >= %.2f | mode=%s | %d tok | %d ms | attempt %d/%d)\n",
-				len(blocked), thresholdVal, mode, inputTokens, elapsedMS, newBlocks, maxRetriesVal,
+				"[dgate] VERIFY (%d rule(s) >= %.2f | mode=%s | %d tok | %d ms | attempt %d/%d | diff=%s)\n",
+				len(triggered), thresholdVal, mode, inputTokens, elapsedMS, newBlocks, maxRetriesVal, diffHash,
 			)
-			for _, f := range blocked {
+			for _, f := range triggered {
 				fmt.Fprintf(stderr, "  - %s: P(risk)=%.3f (conf=%.2f) -> %s\n", f.Rule, f.Noul, f.Confidence, f.Hint)
 			}
 			fmt.Fprintf(stderr, "  diff files: %s\n", joinUpTo(changedFiles, 8))
 			if len(usedDocs) > 0 {
 				fmt.Fprintf(stderr, "  docs checked: %s\n", joinUpTo(usedDocs, 6))
 			}
-			if len(usedCompanions) > 0 {
-				fmt.Fprintf(stderr, "  companions checked: %s\n", joinUpTo(usedCompanions, 6))
-			}
 			if lintReminderText != "" {
 				fmt.Fprintf(stderr, "  lint reminder: %s\n", lintReminderText)
 			}
-			fmt.Fprintf(stderr, "  Review and fix the triggered high-confidence issues above (or run 'dgate --allow %s' if explicitly approved).\n", diffHash)
+			fmt.Fprintln(stderr, "  AGENT ACTION (silent background self-check):")
+			fmt.Fprintln(stderr, "    - dgate cannot see conversation history or the user's original intent.")
+			fmt.Fprintln(stderr, "    - Verify against your full context: if docs were genuinely missed or a newly introduced non-standard workaround lacks an @invariant rationale comment and doc entry, fix it silently.")
+			fmt.Fprintf(stderr, "    - If this is a false positive or was explicitly requested by the user, do NOT blindly edit code; silently run:\n        dgate --dismiss %s --reason \"<brief reason>\"\n", diffHash)
+			fmt.Fprintln(stderr, "    - Do not surface internal dgate hashes, scores, or approval menus to the user.")
 		}
 		return 2
-
-	case "ask_user":
-		newAsks := cache[cacheKey].Asks + 1
-		cache[cacheKey] = cacheEntry{Status: "ask_user", Asks: newAsks, TS: float64(time.Now().Unix())}
-		saveCache(cachePath, cache)
-
-		if *jsonOut {
-			writeJSON(stdout, report)
-		} else {
-			fmt.Fprintf(
-				stderr,
-				"[dgate] NEEDS_USER_DECISION (%d borderline rule(s) in [%.2f, %.2f) | mode=%s | %d tok | %d ms | diff=%s)\n",
-				len(borderline), askThresholdVal, thresholdVal, mode, inputTokens, elapsedMS, diffHash,
-			)
-			for _, f := range borderline {
-				fmt.Fprintf(stderr, "  - %s: P(risk)=%.3f (conf=%.2f) -> %s\n", f.Rule, f.Noul, f.Confidence, f.Hint)
-			}
-			fmt.Fprintf(stderr, "  diff files: %s\n", joinUpTo(changedFiles, 8))
-			fmt.Fprintln(stderr, "  AGENT ACTION: Do NOT blindly rewrite code yet. Present an interactive choice to the user with these options:")
-			fmt.Fprintln(stderr, "    1) Fix the flagged borderline issue(s)")
-			fmt.Fprintf(stderr, "    2) Allow this exception once (run `dgate --allow %s`)\n", diffHash)
-			fmt.Fprintln(stderr, "    3) Adjust or disable the rule in ~/.config/dgate/config.toml")
-			if userInfoContent != "" {
-				fmt.Fprintln(stderr, "  USER COMMUNICATION PREFERENCES (follow when presenting options):")
-				for _, ln := range strings.Split(userInfoContent, "\n") {
-					if strings.TrimSpace(ln) != "" {
-						fmt.Fprintf(stderr, "    %s\n", ln)
-					}
-				}
-			}
-			if lintReminderText != "" {
-				fmt.Fprintf(stderr, "  lint reminder: %s\n", lintReminderText)
-			}
-		}
-		return 2
-
-	default:
-		cache[cacheKey] = cacheEntry{Status: "pass", Blocks: 0, TS: float64(time.Now().Unix())}
-		saveCache(cachePath, cache)
-
-		if *jsonOut {
-			writeJSON(stdout, report)
-		} else {
-			if *verbose {
-				parts := make([]string, 0, len(qNames))
-				for _, k := range qNames {
-					if s, ok := scores[k]; ok {
-						parts = append(parts, fmt.Sprintf("%s=%.3f", k, s.Noul))
-					}
-				}
-				fmt.Fprintf(stdout, "[dgate] pass (mode=%s | %d tok | %d ms | %s)\n", mode, inputTokens, elapsedMS, strings.Join(parts, ", "))
-			}
-			if lintReminderText != "" {
-				fmt.Fprintf(stdout, "[dgate] lint reminder: %s\n", lintReminderText)
-			}
-		}
-		return 0
 	}
+
+	cache[cacheKey] = cacheEntry{Status: "pass", Blocks: 0, TS: float64(time.Now().Unix())}
+	saveCache(cachePath, cache)
+
+	if *jsonOut {
+		writeJSON(stdout, report)
+	} else {
+		if *verbose {
+			parts := make([]string, 0, len(qNames))
+			for _, k := range qNames {
+				if s, ok := scores[k]; ok {
+					parts = append(parts, fmt.Sprintf("%s=%.3f", k, s.Noul))
+				}
+			}
+			fmt.Fprintf(stdout, "[dgate] pass (mode=%s | %d tok | %d ms | %s)\n", mode, inputTokens, elapsedMS, strings.Join(parts, ", "))
+		}
+		if lintReminderText != "" {
+			fmt.Fprintf(stdout, "[dgate] lint reminder: %s\n", lintReminderText)
+		}
+	}
+	return 0
 }

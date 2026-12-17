@@ -2,26 +2,28 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-A zero-configuration semantic gate CLI for code changes, powered by Google AI Studio **`gemini-decision-2`** (pure Go with a single zero-transitive-dependency TOML parser, cross-compilable into a `CGO_ENABLED=0` static single binary for macOS / Linux / Windows).
+A cross-agent **local deterministic hard lock + background silent memory guard** CLI for code changes (pure Go with a single zero-transitive-dependency TOML parser, cross-compilable into a `CGO_ENABLED=0` static single binary for macOS / Linux / Windows).
 
-Hook it into Claude Code, Antigravity (`agy`), Codex CLI, Omnigent, or Git `pre-push` to intercept high-confidence risks before an Agent finishes its turn or code gets pushed — with a single ~120ms–800ms Decisions API call that consumes 0 output tokens. No need to maintain an `AGENTS.md` in every repository, and no extra read-only reviewer accounts to configure.
+Hook it into Claude Code, Antigravity (`agy`), Codex CLI, Omnigent, or Git `pre-push` to enforce personal coding invariants locally in **0 ms** and run lightweight background doc/workaround reminders silently between `dgate` and the main AI—without maintaining `AGENTS.md` in every repo and without interrupting humans with technical review popups.
 
-## Core Design
+## Two-Layer Silent Architecture
 
-- **Automatic with-docs / no-docs switching**: Automatically sniffs out documentation in the repository (`docs/`, `spec/`, `kb/`, `README.md`, etc.) along with accompanying tests/scripts. When documentation exists, it additionally checks whether the implementation violates documented constraints and whether the documentation missed an update; when there is none, it degrades gracefully instead of fabricating documentation issues.
-- **Built-in personal engineering preferences + global rule extension**:
-  - Built-in `inline_or_low_value_tests` rule by default: favors meaningful E2E tests and blocks unit tests inlined into business source files (such as inline `#[cfg(test)]` blocks) as well as meaningless boilerplate/empty-shell unit tests; genuinely necessary unit tests should live in dedicated test files.
-  - Built-in `non_english_code_or_comments` rule by default: requires that code identifiers, comments, and docstrings in source files be written in English (user-facing localized documentation and i18n copy are unaffected).
-  - Built-in `undocumented_workaround_or_deviation` rule by default: when a special environment requires deliberately deviating from conventional best practices, it demands both an in-source English comment explaining the reason and a corresponding note captured in the repository documentation; once fully recorded, subsequent audits automatically recognize it as a confirmed constraint, avoiding repeated false positives.
-  - Cross-repository personal preferences are configured in a single `~/.config/dgate/config.toml` file (override its path via `--config` / `DGATE_CONFIG_FILE`) — add custom rules under `[rules.<name>]` or disable a built-in one with `enabled = false`; see `examples/config.example.toml`.
-- **Three-tier silent/negotiated gating (no nitpicking; ask the user when uncertain)**:
-  - `< 0.45`: silently allow (exit `0`).
-  - `0.45 ~ 0.75` (gray zone): exit `2` and print `[dgate] NEEDS_USER_DECISION` (`"status": "ask_user"` with `--json`), instructing the Agent to first present interactive options to the user (fix / run `dgate --allow <diff_hash>` to allow it this time / adjust global rules), and each diff is asked about at most once.
-  - `>= 0.75`: high-confidence risk (`BLOCKED`, exit `2`), for the Agent to review and fix directly.
-- See [`docs/DESIGN.md`](docs/DESIGN.md) for the full architecture and design trade-offs.
-- **Automatic lint reminders**: When source code changes are detected, it automatically reminds you to run the appropriate static analysis tool for the language stack (e.g. `cargo clippy`, `golangci-lint`/`go vet`, `ruff check`, `npm run lint`, `clang-tidy`, `shellcheck`) at zero extra token cost; documentation-only changes are left alone, and it can be turned off with `DGATE_LINT_REMINDER=0`.
-- **Anti-infinite-loop + cache deduplication**: Results are cached in `.git/.dgate_cache.json` (keeping the working tree clean). A diff that already passed is allowed through instantly in 0ms; after the same diff is blocked `--max-retries` consecutive times (default `2`), it is automatically allowed through to prevent looping; `DGATE_SKIP=1` skips a check temporarily.
-- **Free-tier friendly**: Default input budget of `37,500` tokens (75% of the Google AI Studio free-tier `50,000 TPM`), with 0 output tokens per request.
+### Layer 1: Local Deterministic Hard Engine (0 ms, 0 API, exact `file:line`)
+Runs first on every diff and hard-blocks (exit `2`) with exact `file:line` locations and source snippets—never auto-bypassed by `--max-retries`:
+
+- **`non_english_code_or_comments`**: flags non-English comments or identifiers in added source lines (skips Markdown/docs, i18n paths, and localized UI string literals; disable via `[rules.non_english_code_or_comments] enabled = false`).
+- **`inline_unit_tests`**: blocks inline unit test blocks inside production source files (e.g., Rust `#[cfg(test)]` / `mod tests`, Go `func Test...(*testing.T)` outside `*_test.go`, Python/JS inline tests; disable via `[rules.inline_unit_tests] enabled = false`).
+- **`@invariant` anti-tampering hard lock**: protects real-world non-standard implementations marked with `@invariant` comments. Modifying or deleting an `@invariant` comment line **or** editing inside its adjacent protected code block immediately blocks the AI from "cleaning it up" back into textbook patterns (only unlockable via `dgate --dismiss <diff_hash> --reason "..."` when the user explicitly requests lifting the constraint).
+- **Privacy isolation (`local_only_paths`)**: repositories matching `local_only_paths` in `~/.config/dgate/config.toml` (supports `~`, directory prefixes, `/**`, and globs) run Layer 1 only and **never** send diffs to any external API.
+
+### Layer 2: Background Lightweight Semantic Layer (`gemini-decision-2`)
+Only runs when the repo is not in `local_only_paths` **and** at least one semantic rule is active (repos with no docs and no custom rules skip the cloud API completely in 0 ms):
+
+- **Focused rule set** (`with_docs` by default): `doc_or_spec_contradiction`, `doc_drift_needs_update`, `undocumented_workaround_or_deviation` (ensuring new non-standard workarounds add an inline `@invariant` comment + doc entry), plus any custom `[rules.<name>]` in `config.toml`.
+- **Silent `VERIFY` loop (no user popups)**: instead of blind hard-blocking or showing `1/2/3` menus to humans, semantic hits (`>= threshold`, default `0.75`) emit a restrained `[dgate] VERIFY` prompt to the main AI stating that `dgate` cannot see conversation history—the AI silently fixes real omissions, or silently runs `dgate --dismiss <diff_hash> --reason "<brief reason>"` when a change was explicitly requested or is a false positive.
+- **Zero output tokens & free-tier friendly**: ~120–800 ms via Google AI Studio Decisions API (`37,500` default input token budget, 0 output tokens), with `.git/.dgate_cache.json` deduplication, Layer 2 `--max-retries` anti-loop, and stack-specific lint reminders.
+
+See [`docs/DESIGN.md`](docs/DESIGN.md) (plus [`docs/PAIN_POINTS.md`](docs/PAIN_POINTS.md) and [`docs/SCOPE_REDUCTION.md`](docs/SCOPE_REDUCTION.md)) for the full design rationale.
 
 ## Installation & Build
 
@@ -44,66 +46,74 @@ make cross
 # Check the current repository's working-tree changes (default)
 dgate
 
-# Preview only the sniffing results, mode, and estimated tokens (no API call, no key required)
+# Preview local checks, sniffing mode, active rules, and estimated tokens (no API call)
 dgate --dry-run
 
 # Check a specific commit range (suitable for pre-push / PR)
 dgate --range main..HEAD
 
-# Output JSON results / adjust thresholds
+# Silently dismiss a verified false positive or user-authorized exception (caches 0ms pass)
+dgate --dismiss current --reason "user explicitly requested this behavior"
+
+# Output JSON results / adjust threshold
 dgate --json --threshold 0.80
 ```
 
 ## Global Hook Integration
 
-The `hooks/` and `examples/` directories ship ready-to-use configurations and example templates:
+The `hooks/` and `examples/` directories ship ready-to-use templates:
 
-- `hooks/claude-settings.json`: merge into `~/.claude/settings.json` (Claude Code `Stop` hook)
-- `hooks/antigravity-hooks.json`: merge into `~/.gemini/config/hooks.json` (Antigravity `SessionStart` + `Stop` hooks via the native `dgate hook agy` subcommand; Antigravity pipes hook JSON on stdin and requires strict protojson on stdout with exit `0`)
+- `hooks/claude-settings.json`: merge into `~/.claude/settings.json` (Claude Code `SessionStart` + `Stop` hooks)
+- `hooks/antigravity-hooks.json`: merge into `~/.gemini/config/hooks.json` (Antigravity `SessionStart` + `Stop` hooks via native `dgate hook agy`, speaking strict protojson with exit `0`)
 - `hooks/omnigent-policy.yaml`: plug into the Omnigent global verification gate
 - `hooks/git-pre-push.sh`: configure as a global Git `pre-push` hook
-- `examples/config.example.toml`: copy to `~/.config/dgate/config.toml` to customize cross-repository preference rules, optional top-level settings, and your user profile / communication style (automatically injected via `dgate context` on `SessionStart`, **hard limit of 512 non-whitespace characters** on `userinfo` — exceeding it exits `2` and blocks)
+- `examples/config.example.toml`: copy to `~/.config/dgate/config.toml` for unified settings (`local_only_paths`, `api_key`, Layer 1/Layer 2 rule toggles, custom rules, and `userinfo` injected via `dgate context` with a **512 non-whitespace character** hard limit)
 
 ## Configuration (`~/.config/dgate/config.toml`)
 
-All global settings live in a single optional TOML file at `~/.config/dgate/config.toml` (override via `--config` or `DGATE_CONFIG_FILE`). Every top-level key is optional:
+All global settings live in a single optional TOML file at `~/.config/dgate/config.toml` (override via `--config` or `DGATE_CONFIG_FILE`):
 
 ```toml
 # Optional settings (built-in defaults shown, commented out):
 #model = "gemini-decision-2"
 #threshold = 0.75
-#ask_threshold = 0.45
 #max_tokens = 37500
 #max_retries = 2
 #timeout = 15.0
 #lint_reminder = true
 
-# API key (the GEMINI_API_KEY env var takes precedence over this value):
+# API key (GEMINI_API_KEY env var takes precedence; chmod 600 recommended):
 #api_key = ""
+
+# Privacy isolation: repos matching these paths run Layer 1 only (0 external API calls):
+local_only_paths = ["~/work/private", "~/clients/**"]
 
 # User profile injected via `dgate context` (<= 512 non-whitespace chars):
 userinfo = "I am a vibe-coding user. Report conclusions in plain language."
 
-[rules.my_custom_rule]
-instructions = "Does the diff add debug prints?"
+# Disable a Layer 1 local rule if desired:
+#[rules.inline_unit_tests]
+#enabled = false
 
-[rules.inline_or_low_value_tests]
-enabled = false
+# Add a custom Layer 2 semantic rule:
+[rules.prefer_real_e2e_over_mocks]
+mode = "all"
+instructions = "Does the GIT DIFF replace real end-to-end verification with brittle mocks?"
 ```
 
-Precedence is strictly: **CLI flag > environment variable > config.toml > built-in default**. An explicit zero value in `config.toml` (e.g. `lint_reminder = false` or `max_retries = 0`) still overrides the default.
+Precedence is strictly: **CLI flag > environment variable > config.toml > built-in default**.
 
 ## Environment Variables
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `GEMINI_API_KEY` | none | Google AI Studio API key (takes precedence over `api_key` in config.toml; when both are unset, fails open and skips by default; add `--strict-api` to block on failure instead) |
+| `GEMINI_API_KEY` | none | Google AI Studio API key (takes precedence over `api_key` in `config.toml`; fails open unless `--strict-api`) |
 | `DGATE_MODEL` | `gemini-decision-2` | Model name |
-| `DGATE_ASK_THRESHOLD` | `0.45` | Gray-zone threshold for asking the user `[0, 1]` (set to `>= DGATE_THRESHOLD` to disable) |
-| `DGATE_THRESHOLD` | `0.75` | High-confidence direct-block threshold `[0, 1]` |
+| `DGATE_THRESHOLD` | `0.75` | Layer 2 `VERIFY` threshold `[0, 1]` |
 | `DGATE_MAX_TOKENS` | `37500` | Estimated input token limit per request |
-| `DGATE_MAX_RETRIES` | `2` | Maximum consecutive blocks for the same diff |
-| `DGATE_TIMEOUT` | `15.0` | HTTP timeout in seconds (matches `timeout` in config.toml) |
+| `DGATE_MAX_RETRIES` | `2` | Maximum consecutive Layer 2 `VERIFY` prompts on the same diff (does not bypass Layer 1) |
+| `DGATE_TIMEOUT` | `15.0` | HTTP timeout in seconds |
+| `DGATE_LINT_REMINDER` | `1` | Set to `0` to disable stack-specific lint reminders |
 | `DGATE_CONFIG_FILE` | `~/.config/dgate/config.toml` | Path to the unified TOML config file |
 | `DGATE_SKIP` | empty | Set to `1` to skip the check temporarily |
 

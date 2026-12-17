@@ -6,6 +6,5 @@ verification_gate:
   block_on_exit_code: 2
   env:
     DGATE_MODEL: "gemini-decision-2"
-    DGATE_ASK_THRESHOLD: "0.45"
     DGATE_THRESHOLD: "0.75"
     DGATE_MAX_TOKENS: "37500"

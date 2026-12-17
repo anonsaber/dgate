@@ -37,12 +37,9 @@ func newMockDecisionsServer() *mockDecisionsServer {
 		for qid := range req.Questions {
 			prob := 0.04
 			conf := 0.96
-			if mode == "block" && (qid == "doc_or_spec_contradiction" || qid == "high_severity_logic_or_safety_bug") {
+			if mode == "verify" && (qid == "doc_or_spec_contradiction" || qid == "my_custom_rule") {
 				prob = 0.91
 				conf = 0.91
-			} else if mode == "ask_user" && qid == "inline_or_low_value_tests" {
-				prob = 0.58
-				conf = 0.58
 			}
 			p, c := prob, conf
 			answers[qid] = noulAnswer{Type: "noul", Noul: &p, Confidence: &c}
@@ -72,22 +69,22 @@ func (m *mockDecisionsServer) count() int {
 	return len(m.requests)
 }
 
+func mustGitCmd(t *testing.T, repo string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = repo
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
+	}
+}
+
 func initTempGitRepo(t *testing.T, withDocs bool) string {
 	t.Helper()
 	root := t.TempDir()
 
-	mustGit := func(args ...string) {
-		t.Helper()
-		cmd := exec.Command("git", args...)
-		cmd.Dir = root
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
-		}
-	}
-
-	mustGit("init", "-q")
-	mustGit("config", "user.email", "test@example.com")
-	mustGit("config", "user.name", "Test User")
+	mustGitCmd(t, root, "init", "-q")
+	mustGitCmd(t, root, "config", "user.email", "test@example.com")
+	mustGitCmd(t, root, "config", "user.name", "Test User")
 
 	_ = os.MkdirAll(filepath.Join(root, "src"), 0o755)
 	_ = os.WriteFile(
@@ -109,8 +106,8 @@ func initTempGitRepo(t *testing.T, withDocs bool) string {
 		)
 	}
 
-	mustGit("add", ".")
-	mustGit("commit", "-q", "-m", "initial")
+	mustGitCmd(t, root, "add", ".")
+	mustGitCmd(t, root, "commit", "-q", "-m", "initial")
 
 	_ = os.WriteFile(
 		filepath.Join(root, "src", "auth.py"),
@@ -144,132 +141,216 @@ func TestDgateEndToEnd(t *testing.T) {
 	isolateConfig(t)
 	t.Setenv("GEMINI_API_KEY", "test-key-go")
 
-	t.Run("with_docs sends doc questions and caches pass", func(t *testing.T) {
+	t.Run("Layer 1 non_english_code_or_comments and inline_unit_tests with exact file:line", func(t *testing.T) {
 		mock.reset("pass")
+		isolateConfig(t)
 		repo := initTempGitRepo(t, true)
 
-		var out1, err1 bytes.Buffer
-		rc1 := Run([]string{"--repo", repo, "--endpoint", mock.server.URL, "--verbose"}, &out1, &err1)
-		if rc1 != 0 {
-			t.Fatalf("expected exit 0, got %d (stderr=%s)", rc1, err1.String())
+		// Add a Rust production file with both a non-English comment (line 2)
+		// and an inline #[cfg(test)] block (line 5). Use escaped runes so Go
+		// test source remains 100% ASCII.
+		rsContent := "pub fn compute() -> i32 {\n    // " + "\u4e2d\u6587\u6ce8\u91ca" + "\n    42\n}\n#[cfg(test)]\nmod tests {\n}\n"
+		_ = os.WriteFile(filepath.Join(repo, "src", "lib.rs"), []byte(rsContent), 0o644)
+
+		var out, errBuf bytes.Buffer
+		rc := Run([]string{"--repo", repo, "--endpoint", mock.server.URL, "--max-retries", "1"}, &out, &errBuf)
+		if rc != 2 {
+			t.Fatalf("expected Layer 1 exit 2, got %d (out=%q err=%q)", rc, out.String(), errBuf.String())
 		}
-		if mock.count() != 1 {
-			t.Fatalf("expected 1 API call, got %d", mock.count())
+		if mock.count() != 0 {
+			t.Fatalf("Layer 1 block must not call cloud API, got %d calls", mock.count())
 		}
-		if mock.apiKeys[0] != "test-key-go" {
-			t.Fatalf("unexpected api key header: %q", mock.apiKeys[0])
+		errStr := errBuf.String()
+		if !strings.Contains(errStr, "src/lib.rs:2 [non_english_code_or_comments]") {
+			t.Fatalf("expected exact file:line for non_english_code_or_comments, got %q", errStr)
 		}
-		req := mock.requests[0]
-		for _, mustHave := range []string{
-			"doc_or_spec_contradiction",
-			"doc_drift_needs_update",
-			"inline_or_low_value_tests",
-			"non_english_code_or_comments",
-			"undocumented_workaround_or_deviation",
-		} {
-			if _, ok := req.Questions[mustHave]; !ok {
-				t.Fatalf("missing expected question %q", mustHave)
+		if !strings.Contains(errStr, "src/lib.rs:5 [inline_unit_tests]") {
+			t.Fatalf("expected exact file:line for inline_unit_tests, got %q", errStr)
+		}
+
+		// Layer 1 deterministic blocks must NOT auto-bypass via --max-retries.
+		for attempt := 0; attempt < 3; attempt++ {
+			var o2, e2 bytes.Buffer
+			if rc2 := Run([]string{"--repo", repo, "--endpoint", mock.server.URL, "--max-retries", "1"}, &o2, &e2); rc2 != 2 {
+				t.Fatalf("attempt %d: Layer 1 must stay blocked, got rc=%d", attempt, rc2)
 			}
 		}
 
-		// Second identical run hits .git/.dgate_cache.json
-		var out2, err2 bytes.Buffer
-		rc2 := Run([]string{"--repo", repo, "--endpoint", mock.server.URL, "--verbose"}, &out2, &err2)
-		if rc2 != 0 || mock.count() != 1 || !strings.Contains(out2.String(), "cached") {
-			t.Fatalf("expected cached pass: rc=%d calls=%d out=%q", rc2, mock.count(), out2.String())
+		// Disabling both local rules in config.toml allows the change through
+		// without injecting them into Layer 2 cloud questions.
+		writeConfig(t, `
+[rules.non_english_code_or_comments]
+enabled = false
+
+[rules.inline_unit_tests]
+enabled = false
+`)
+		var outDis, errDis bytes.Buffer
+		rcDis := Run([]string{"--repo", repo, "--endpoint", mock.server.URL}, &outDis, &errDis)
+		if rcDis != 0 {
+			t.Fatalf("expected exit 0 when local rules disabled, got rc=%d err=%q", rcDis, errDis.String())
+		}
+		if mock.count() != 1 {
+			t.Fatalf("expected 1 Layer 2 call (with_docs), got %d", mock.count())
+		}
+		for _, localName := range []string{"non_english_code_or_comments", "inline_unit_tests"} {
+			if _, ok := mock.requests[0].Questions[localName]; ok {
+				t.Fatalf("local rule %q must never be sent to cloud API", localName)
+			}
 		}
 
-		// Verify working tree is not polluted by cache file
-		_, st, _ := runGit(repo, "status", "--short")
-		if strings.Contains(st, ".dgate_cache") {
-			t.Fatalf("cache leaked into working tree: %s", st)
+		// Verify exemptions: Markdown docs, i18n paths, localized UI string
+		// literals inside code, and standalone test files must not trigger Layer 1.
+		isolateConfig(t)
+		mock.reset("pass")
+		repo2 := initTempGitRepo(t, false)
+		_ = os.MkdirAll(filepath.Join(repo2, "src", "i18n"), 0o755)
+		_ = os.MkdirAll(filepath.Join(repo2, "tests"), 0o755)
+		_ = os.WriteFile(filepath.Join(repo2, "NOTES.md"), []byte("# "+"\u4e2d\u6587\u6587\u6863"+"\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(repo2, "src", "i18n", "zh.py"), []byte("# "+"\u4e2d\u6587\u8bf4\u660e"+"\nMSG = \"ok\"\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(repo2, "src", "ui.py"), []byte("LABEL = \""+"\u63d0\u4ea4"+"\";\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(repo2, "tests", "test_extra.py"), []byte("def test_real_flow():\n    assert True\n"), 0o644)
+
+		var outEx, errEx bytes.Buffer
+		rcEx := Run([]string{"--repo", repo2, "--endpoint", mock.server.URL, "--json"}, &outEx, &errEx)
+		if rcEx != 0 || mock.count() != 0 {
+			t.Fatalf("expected exempt files to pass locally with 0 API calls: rc=%d calls=%d out=%q err=%q", rcEx, mock.count(), outEx.String(), errEx.String())
 		}
 	})
 
-	t.Run("no_docs degrades gracefully without doc questions", func(t *testing.T) {
+	t.Run("Layer 1 @invariant anti-tampering lock on direct and adjacent edits", func(t *testing.T) {
 		mock.reset("pass")
+		isolateConfig(t)
+		repo := initTempGitRepo(t, false)
+
+		// Commit a Go file with an @invariant protecting a multi-line function
+		// whose body extends more than 3 lines below the marker.
+		baseGo := strings.Join([]string{
+			"package sample",
+			"",
+			"// @invariant(real-world): Legacy proxy drops keep-alive; must keep DisableKeepAlives.",
+			"func makeTransport() int {",
+			"    a := 1",
+			"    b := 2",
+			"    c := 3",
+			"    d := 4",
+			"    e := 5",
+			"    return a + b + c + d + e",
+			"}",
+			"",
+		}, "\n")
+		goPath := filepath.Join(repo, "src", "transport.go")
+		_ = os.WriteFile(goPath, []byte(baseGo), 0o644)
+		mustGitCmd(t, repo, "add", ".")
+		mustGitCmd(t, repo, "commit", "-q", "-m", "add invariant protected transport")
+
+		// Case 1: Edit line 9 inside the protected function (>3 lines below
+		// the @invariant comment line, so @invariant is outside diff context).
+		editedBody := strings.Replace(baseGo, "e := 5", "e := 99", 1)
+		_ = os.WriteFile(goPath, []byte(editedBody), 0o644)
+
+		var out1, err1 bytes.Buffer
+		rc1 := Run([]string{"--repo", repo, "--endpoint", mock.server.URL}, &out1, &err1)
+		if rc1 != 2 || mock.count() != 0 {
+			t.Fatalf("expected @invariant hard block with 0 API calls: rc=%d calls=%d err=%q", rc1, mock.count(), err1.String())
+		}
+		if !strings.Contains(err1.String(), "src/transport.go:9 [invariant_protection]") ||
+			!strings.Contains(err1.String(), "INVARIANT LOCK") ||
+			!strings.Contains(err1.String(), "--dismiss") {
+			t.Fatalf("expected exact file:line and INVARIANT LOCK guidance, got %q", err1.String())
+		}
+
+		// Explicit user-approved dismissal unlocks the exact diff in 0ms.
+		var outD, errD bytes.Buffer
+		if rcD := Run([]string{"--repo", repo, "--dismiss", "current", "--reason", "user explicitly lifted proxy constraint"}, &outD, &errD); rcD != 0 {
+			t.Fatalf("--dismiss current failed: rc=%d err=%q", rcD, errD.String())
+		}
+		var outAfter, errAfter bytes.Buffer
+		rcAfter := Run([]string{"--repo", repo, "--endpoint", mock.server.URL, "--json"}, &outAfter, &errAfter)
+		if rcAfter != 0 || mock.count() != 0 || !strings.Contains(outAfter.String(), `"reason": "dismissed"`) {
+			t.Fatalf("expected dismissed pass in 0ms: rc=%d calls=%d out=%q err=%q", rcAfter, mock.count(), outAfter.String(), errAfter.String())
+		}
+
+		// Case 2: Deleting the @invariant comment line directly also blocks.
+		deletedComment := strings.Replace(baseGo, "// @invariant(real-world): Legacy proxy drops keep-alive; must keep DisableKeepAlives.\n", "", 1)
+		_ = os.WriteFile(goPath, []byte(deletedComment), 0o644)
+		var out2, err2 bytes.Buffer
+		rc2 := Run([]string{"--repo", repo, "--endpoint", mock.server.URL}, &out2, &err2)
+		if rc2 != 2 || !strings.Contains(err2.String(), "src/transport.go:3 [invariant_protection]") {
+			t.Fatalf("expected direct @invariant deletion block at line 3, got rc=%d err=%q", rc2, err2.String())
+		}
+
+		// Case 3: Adding a brand-new @invariant in a new file passes cleanly.
+		mustGitCmd(t, repo, "checkout", "--", ".")
+		newInv := "package sample\n// @invariant(real-world): Required for old firmware.\nfunc ok() int { return 1 }\n"
+		_ = os.WriteFile(filepath.Join(repo, "src", "new_inv.go"), []byte(newInv), 0o644)
+		var out3, err3 bytes.Buffer
+		rc3 := Run([]string{"--repo", repo, "--endpoint", mock.server.URL}, &out3, &err3)
+		if rc3 != 0 {
+			t.Fatalf("expected brand-new @invariant to pass, got rc=%d err=%q", rc3, err3.String())
+		}
+	})
+
+	t.Run("local_only_paths never sends diffs to external API", func(t *testing.T) {
+		mock.reset("verify")
+		repo := initTempGitRepo(t, true) // has docs + API key set
+
+		// Match via parent directory prefix.
+		parentDir := filepath.Dir(repo)
+		writeConfig(t, "local_only_paths = [\""+filepath.ToSlash(parentDir)+"\"]\n")
+
+		var out, errBuf bytes.Buffer
+		rc := Run([]string{"--repo", repo, "--endpoint", mock.server.URL, "--strict-api", "--json"}, &out, &errBuf)
+		if rc != 0 {
+			t.Fatalf("expected exit 0 for local_only repo, got rc=%d err=%q", rc, errBuf.String())
+		}
+		if mock.count() != 0 {
+			t.Fatalf("local_only_paths must make 0 API calls, got %d", mock.count())
+		}
+		var rep gateReport
+		if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+			t.Fatalf("invalid json: %v", err)
+		}
+		if !rep.LocalOnly || rep.Reason != "local_only" {
+			t.Fatalf("expected local_only=true reason=local_only, got %+v", rep)
+		}
+
+		// Match via glob pattern.
+		globPat := filepath.ToSlash(filepath.Join(parentDir, "*"))
+		writeConfig(t, "local_only_paths = [\""+globPat+"\"]\n")
+		var outG, errG bytes.Buffer
+		rcG := Run([]string{"--repo", repo, "--endpoint", mock.server.URL, "--json"}, &outG, &errG)
+		if rcG != 0 || mock.count() != 0 {
+			t.Fatalf("glob local_only_paths must make 0 API calls: rc=%d calls=%d err=%q", rcG, mock.count(), errG.String())
+		}
+	})
+
+	t.Run("no_docs without custom rules skips cloud API; custom rule activates Layer 2", func(t *testing.T) {
+		mock.reset("pass")
+		isolateConfig(t)
 		repo := initTempGitRepo(t, false)
 
 		var out, errBuf bytes.Buffer
 		rc := Run([]string{"--repo", repo, "--endpoint", mock.server.URL, "--json"}, &out, &errBuf)
 		if rc != 0 {
-			t.Fatalf("expected exit 0, got %d", rc)
+			t.Fatalf("expected exit 0, got %d (err=%s)", rc, errBuf.String())
+		}
+		if mock.count() != 0 {
+			t.Fatalf("no_docs without custom rules must skip cloud API, got %d calls", mock.count())
 		}
 		var rep gateReport
 		if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
-			t.Fatalf("invalid json output: %v", err)
+			t.Fatalf("invalid json: %v", err)
 		}
-		if rep.Mode != "no_docs" {
-			t.Fatalf("expected mode=no_docs, got %q", rep.Mode)
+		if rep.Mode != "no_docs" || rep.Reason != "no_semantic_rules" {
+			t.Fatalf("expected mode=no_docs reason=no_semantic_rules, got %+v", rep)
 		}
 		if !strings.Contains(rep.LintReminder, "ruff check .") {
 			t.Fatalf("expected Python lint reminder, got %q", rep.LintReminder)
 		}
-		req := mock.requests[0]
-		if _, ok := req.Questions["doc_or_spec_contradiction"]; ok {
-			t.Fatalf("doc_or_spec_contradiction should not be asked in no_docs mode")
-		}
-	})
 
-	t.Run("block returns exit 2 and triggers anti-loop after max-retries", func(t *testing.T) {
-		mock.reset("block")
-		repo := initTempGitRepo(t, true)
-
-		for attempt := 1; attempt <= 2; attempt++ {
-			var out, errBuf bytes.Buffer
-			rc := Run([]string{"--repo", repo, "--endpoint", mock.server.URL, "--max-retries", "2"}, &out, &errBuf)
-			if rc != 2 {
-				t.Fatalf("attempt %d: expected exit 2, got %d", attempt, rc)
-			}
-			if !strings.Contains(errBuf.String(), "BLOCKED") {
-				t.Fatalf("expected BLOCKED in stderr, got %q", errBuf.String())
-			}
-		}
-
-		var out3, err3 bytes.Buffer
-		rc3 := Run([]string{"--repo", repo, "--endpoint", mock.server.URL, "--max-retries", "2"}, &out3, &err3)
-		if rc3 != 0 || !strings.Contains(err3.String(), "anti-loop bypass") || mock.count() != 2 {
-			t.Fatalf("expected anti-loop pass: rc=%d calls=%d err=%q", rc3, mock.count(), err3.String())
-		}
-	})
-
-	t.Run("ask_user band, anti-nag, and --allow current", func(t *testing.T) {
-		mock.reset("ask_user")
-		repo := initTempGitRepo(t, false)
-
-		var out1, err1 bytes.Buffer
-		rc1 := Run([]string{"--repo", repo, "--endpoint", mock.server.URL}, &out1, &err1)
-		if rc1 != 2 || !strings.Contains(err1.String(), "NEEDS_USER_DECISION") {
-			t.Fatalf("expected ask_user exit 2, got rc=%d err=%q", rc1, err1.String())
-		}
-
-		var out2, err2 bytes.Buffer
-		rc2 := Run([]string{"--repo", repo, "--endpoint", mock.server.URL}, &out2, &err2)
-		if rc2 != 0 || !strings.Contains(err2.String(), "anti-nag bypass") || mock.count() != 1 {
-			t.Fatalf("expected anti-nag pass: rc=%d calls=%d err=%q", rc2, mock.count(), err2.String())
-		}
-
-		mock.reset("block")
-		repo2 := initTempGitRepo(t, false)
-		var outA, errA bytes.Buffer
-		if rc := Run([]string{"--repo", repo2, "--allow", "current"}, &outA, &errA); rc != 0 {
-			t.Fatalf("--allow current failed: rc=%d err=%q", rc, errA.String())
-		}
-		var outP, errP bytes.Buffer
-		rcP := Run([]string{"--repo", repo2, "--endpoint", mock.server.URL, "--json"}, &outP, &errP)
-		if rcP != 0 || mock.count() != 0 || !strings.Contains(outP.String(), "user_approved") {
-			t.Fatalf("expected approved pass without API call: rc=%d calls=%d out=%q", rcP, mock.count(), outP.String())
-		}
-	})
-
-	t.Run("config.toml rules override, disable, and dry-run token budget", func(t *testing.T) {
-		mock.reset("pass")
-		repo := initTempGitRepo(t, true)
-
+		// Adding a custom rule enables Layer 2 with only that rule.
 		writeConfig(t, `
-[rules.contract_or_api_break]
-enabled = false
-
 [rules.my_custom_rule]
 mode = "all"
 instructions = "Does the diff add debug prints?"
@@ -277,43 +358,125 @@ true_description = "Contains leftover debug prints."
 false_description = "Clean code."
 hint = "Remove debug prints."
 `)
-
-		var out, errBuf bytes.Buffer
-		rc := Run([]string{"--repo", repo, "--endpoint", mock.server.URL, "--json"}, &out, &errBuf)
-		if rc != 0 {
-			t.Fatalf("expected exit 0, got %d", rc)
+		var outC, errC bytes.Buffer
+		rcC := Run([]string{"--repo", repo, "--endpoint", mock.server.URL, "--json"}, &outC, &errC)
+		if rcC != 0 || mock.count() != 1 {
+			t.Fatalf("expected 1 API call with custom rule: rc=%d calls=%d err=%q", rcC, mock.count(), errC.String())
 		}
 		req := mock.requests[0]
-		if _, ok := req.Questions["contract_or_api_break"]; ok {
-			t.Fatalf("expected contract_or_api_break to be disabled")
+		if len(req.Questions) != 1 {
+			t.Fatalf("expected exactly 1 question, got %v", req.Questions)
 		}
 		if _, ok := req.Questions["my_custom_rule"]; !ok {
-			t.Fatalf("expected my_custom_rule to be included")
-		}
-
-		// Dry-run requires no API key and enforces token budget
-		t.Setenv("GEMINI_API_KEY", "")
-		_ = os.WriteFile(filepath.Join(repo, "src", "big.py"), []byte(strings.Repeat("x = 1\n", 8000)), 0o644)
-		var outD, errD bytes.Buffer
-		rcD := Run([]string{"--repo", repo, "--dry-run", "--max-tokens", "2000"}, &outD, &errD)
-		if rcD != 0 {
-			t.Fatalf("dry-run failed: rc=%d err=%q", rcD, errD.String())
-		}
-		var rep gateReport
-		_ = json.Unmarshal(outD.Bytes(), &rep)
-		if rep.EstimatedInputTokens > 2200 {
-			t.Fatalf("token budget exceeded: %d", rep.EstimatedInputTokens)
+			t.Fatalf("expected my_custom_rule in questions, got %v", req.Questions)
 		}
 	})
 
-	t.Run("config precedence CLI over env over config.toml over default", func(t *testing.T) {
+	t.Run("with_docs sends only remaining 3 built-in rules, caches pass, and verifies silent VERIFY + --dismiss", func(t *testing.T) {
 		mock.reset("pass")
-		repo := initTempGitRepo(t, false)
+		isolateConfig(t)
+		repo := initTempGitRepo(t, true)
 
-		// config.toml threshold beats the built-in default.
+		var out1, err1 bytes.Buffer
+		rc1 := Run([]string{"--repo", repo, "--endpoint", mock.server.URL, "--verbose"}, &out1, &err1)
+		if rc1 != 0 || mock.count() != 1 {
+			t.Fatalf("expected pass with 1 API call: rc=%d calls=%d err=%q", rc1, mock.count(), err1.String())
+		}
+		req := mock.requests[0]
+		expected := []string{"doc_or_spec_contradiction", "doc_drift_needs_update", "undocumented_workaround_or_deviation"}
+		if len(req.Questions) != len(expected) {
+			t.Fatalf("expected exactly %d built-in cloud rules, got %d: %v", len(expected), len(req.Questions), req.Questions)
+		}
+		for _, mustHave := range expected {
+			if _, ok := req.Questions[mustHave]; !ok {
+				t.Fatalf("missing expected rule %q", mustHave)
+			}
+		}
+		for _, removed := range []string{
+			"high_severity_logic_or_safety_bug",
+			"contract_or_api_break",
+			"companion_test_or_script_drift",
+			"inline_or_low_value_tests",
+			"non_english_code_or_comments",
+		} {
+			if _, ok := req.Questions[removed]; ok {
+				t.Fatalf("removed rule %q must not be sent to cloud API", removed)
+			}
+		}
+
+		// Second identical run hits cache (0 API calls) and keeps working tree clean.
+		var out2, err2 bytes.Buffer
+		rc2 := Run([]string{"--repo", repo, "--endpoint", mock.server.URL, "--verbose"}, &out2, &err2)
+		if rc2 != 0 || mock.count() != 1 || !strings.Contains(out2.String(), "cached") {
+			t.Fatalf("expected cached pass: rc=%d calls=%d out=%q", rc2, mock.count(), out2.String())
+		}
+		_, st, _ := runGit(repo, "status", "--short")
+		if strings.Contains(st, ".dgate_cache") {
+			t.Fatalf("cache leaked into working tree: %s", st)
+		}
+
+		// Layer 2 VERIFY prompt + --dismiss --reason loop + anti-loop on fresh repo.
+		mock.reset("verify")
+		repoV := initTempGitRepo(t, true)
+		var outV, errV bytes.Buffer
+		rcV := Run([]string{"--repo", repoV, "--endpoint", mock.server.URL, "--max-retries", "2"}, &outV, &errV)
+		if rcV != 2 {
+			t.Fatalf("expected VERIFY exit 2, got %d", rcV)
+		}
+		errStr := errV.String()
+		if !strings.Contains(errStr, "[dgate] VERIFY") ||
+			!strings.Contains(errStr, "cannot see conversation history") ||
+			!strings.Contains(errStr, "dgate --dismiss") ||
+			strings.Contains(errStr, "NEEDS_USER_DECISION") {
+			t.Fatalf("unexpected VERIFY stderr: %q", errStr)
+		}
+
+		// Dismiss with --reason caches pass in 0ms.
+		var outDis, errDis bytes.Buffer
+		if rcD := Run([]string{"--repo", repoV, "--dismiss", "current", "--reason", "user explicitly requested 5s timeout"}, &outDis, &errDis); rcD != 0 {
+			t.Fatalf("--dismiss failed: rc=%d err=%q", rcD, errDis.String())
+		}
+		var outAfter, errAfter bytes.Buffer
+		rcAfter := Run([]string{"--repo", repoV, "--endpoint", mock.server.URL, "--json"}, &outAfter, &errAfter)
+		if rcAfter != 0 || mock.count() != 1 || !strings.Contains(outAfter.String(), `"reason": "dismissed"`) {
+			t.Fatalf("expected 0ms dismissed pass: rc=%d calls=%d out=%q", rcAfter, mock.count(), outAfter.String())
+		}
+
+		// Deprecated --allow alias continues to work.
+		repoAllow := initTempGitRepo(t, true)
+		var outA, errA bytes.Buffer
+		if rcA := Run([]string{"--repo", repoAllow, "--allow", "current"}, &outA, &errA); rcA != 0 {
+			t.Fatalf("--allow alias failed: rc=%d err=%q", rcA, errA.String())
+		}
+		mock.reset("verify")
+		var outAP, errAP bytes.Buffer
+		rcAP := Run([]string{"--repo", repoAllow, "--endpoint", mock.server.URL, "--json"}, &outAP, &errAP)
+		if rcAP != 0 || mock.count() != 0 {
+			t.Fatalf("expected --allow alias to cache pass: rc=%d calls=%d out=%q", rcAP, mock.count(), outAP.String())
+		}
+
+		// Anti-loop triggers on Layer 2 VERIFY after max-retries.
+		mock.reset("verify")
+		repoLoop := initTempGitRepo(t, true)
+		for attempt := 1; attempt <= 2; attempt++ {
+			var oL, eL bytes.Buffer
+			if rcL := Run([]string{"--repo", repoLoop, "--endpoint", mock.server.URL, "--max-retries", "2"}, &oL, &eL); rcL != 2 {
+				t.Fatalf("attempt %d: expected exit 2, got %d", attempt, rcL)
+			}
+		}
+		var o3, e3 bytes.Buffer
+		rc3 := Run([]string{"--repo", repoLoop, "--endpoint", mock.server.URL, "--max-retries", "2"}, &o3, &e3)
+		if rc3 != 0 || !strings.Contains(e3.String(), "anti-loop bypass") || mock.count() != 2 {
+			t.Fatalf("expected Layer 2 anti-loop bypass: rc=%d calls=%d err=%q", rc3, mock.count(), e3.String())
+		}
+	})
+
+	t.Run("config precedence CLI over env over config.toml over default and dry-run token budget", func(t *testing.T) {
+		mock.reset("pass")
+		repo := initTempGitRepo(t, true)
+
 		writeConfig(t, `
 threshold = 0.80
-ask_threshold = 0.10
 max_retries = 1
 lint_reminder = false
 `)
@@ -323,25 +486,20 @@ lint_reminder = false
 			t.Fatalf("expected exit 0, got %d (err=%s)", rc, errBuf.String())
 		}
 		var rep gateReport
-		if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
-			t.Fatalf("invalid json output: %v", err)
-		}
+		_ = json.Unmarshal(out.Bytes(), &rep)
 		if rep.Threshold != 0.80 {
 			t.Fatalf("expected config threshold 0.80, got %v", rep.Threshold)
-		}
-		if rep.AskThreshold != 0.10 {
-			t.Fatalf("expected config ask_threshold 0.10, got %v", rep.AskThreshold)
 		}
 		if rep.LintReminder != "" {
 			t.Fatalf("expected lint_reminder = false to disable reminder, got %q", rep.LintReminder)
 		}
 
-		// env var beats config.toml.
+		// Env var beats config.toml.
 		t.Setenv("DGATE_THRESHOLD", "0.70")
 		var outE, errE bytes.Buffer
 		rcE := Run([]string{"--repo", repo, "--endpoint", mock.server.URL, "--json", "--force"}, &outE, &errE)
 		if rcE != 0 {
-			t.Fatalf("expected exit 0, got %d (err=%s)", rcE, errE.String())
+			t.Fatalf("expected exit 0, got %d", rcE)
 		}
 		var repE gateReport
 		_ = json.Unmarshal(outE.Bytes(), &repE)
@@ -353,29 +511,40 @@ lint_reminder = false
 		var outC, errC bytes.Buffer
 		rcC := Run([]string{"--repo", repo, "--endpoint", mock.server.URL, "--json", "--force", "--threshold", "0.60"}, &outC, &errC)
 		if rcC != 0 {
-			t.Fatalf("expected exit 0, got %d (err=%s)", rcC, errC.String())
+			t.Fatalf("expected exit 0, got %d", rcC)
 		}
 		var repC gateReport
 		_ = json.Unmarshal(outC.Bytes(), &repC)
 		if repC.Threshold != 0.60 {
 			t.Fatalf("expected CLI threshold 0.60, got %v", repC.Threshold)
 		}
+
+		// Dry-run requires no API key and enforces token budget.
+		t.Setenv("GEMINI_API_KEY", "")
+		_ = os.WriteFile(filepath.Join(repo, "src", "big.py"), []byte(strings.Repeat("x = 1\n", 8000)), 0o644)
+		var outD, errD bytes.Buffer
+		rcD := Run([]string{"--repo", repo, "--dry-run", "--max-tokens", "2000"}, &outD, &errD)
+		if rcD != 0 {
+			t.Fatalf("dry-run failed: rc=%d err=%q", rcD, errD.String())
+		}
+		var repD gateReport
+		_ = json.Unmarshal(outD.Bytes(), &repD)
+		if repD.EstimatedInputTokens > 2200 {
+			t.Fatalf("token budget exceeded: %d", repD.EstimatedInputTokens)
+		}
 	})
 
-	t.Run("userinfo context injection, 512-char hard limit, and ask_user forwarding", func(t *testing.T) {
+	t.Run("userinfo context injection, 512-char limit, invalid TOML, and api_key precedence", func(t *testing.T) {
 		okProfile := "I am a vibe-coding user without much programming background. " +
 			"Report conclusions in plain language and lead with impact and options."
 
 		cfgPath := writeConfig(t, "userinfo = \""+okProfile+"\"\n")
-
 		var outOK, errOK bytes.Buffer
 		rcOK := Run([]string{"context", "--config", cfgPath}, &outOK, &errOK)
 		if rcOK != 0 || !strings.Contains(outOK.String(), "plain language") {
-			t.Fatalf("expected valid userinfo context exit 0, got rc=%d out=%q err=%q", rcOK, outOK.String(), errOK.String())
+			t.Fatalf("expected valid userinfo exit 0, got rc=%d out=%q err=%q", rcOK, outOK.String(), errOK.String())
 		}
 
-		// Exceeding 512 multibyte characters must be hard-blocked with exit 2.
-		// Use escaped runes so the Go source stays 100% ASCII.
 		longPath := writeConfig(t, "userinfo = \""+strings.Repeat("\u5b57", 513)+"\"\n")
 		var outLong, errLong bytes.Buffer
 		rcLong := Run([]string{"context", "--config", longPath}, &outLong, &errLong)
@@ -383,127 +552,45 @@ lint_reminder = false
 			t.Fatalf("expected 512-char hard block exit 2, got rc=%d err=%q", rcLong, errLong.String())
 		}
 
-		// ask_user should forward userinfo preferences into NEEDS_USER_DECISION
-		mock.reset("ask_user")
-		repo := initTempGitRepo(t, false)
-		writeConfig(t, "userinfo = \""+okProfile+"\"\n")
-		var outAsk, errAsk bytes.Buffer
-		rcAsk := Run([]string{"--repo", repo, "--endpoint", mock.server.URL}, &outAsk, &errAsk)
-		if rcAsk != 2 || !strings.Contains(errAsk.String(), "USER COMMUNICATION PREFERENCES") || !strings.Contains(errAsk.String(), "plain language") {
-			t.Fatalf("expected userinfo forwarded in ask_user, got rc=%d err=%q", rcAsk, errAsk.String())
-		}
-	})
-
-	t.Run("invalid TOML syntax exits 2 with config error", func(t *testing.T) {
-		isolateConfig(t)
 		badPath := writeConfig(t, "threshold = [unterminated\n")
-		var out, errBuf bytes.Buffer
-		rc := Run([]string{"context", "--config", badPath}, &out, &errBuf)
-		if rc != 2 || !strings.Contains(errBuf.String(), "[dgate] config error:") {
-			t.Fatalf("expected config error exit 2, got rc=%d err=%q", rc, errBuf.String())
+		var outBad, errBad bytes.Buffer
+		rcBad := Run([]string{"--config", badPath}, &outBad, &errBad)
+		if rcBad != 2 || !strings.Contains(errBad.String(), "[dgate] config error:") {
+			t.Fatalf("expected config error exit 2, got rc=%d err=%q", rcBad, errBad.String())
 		}
 
-		var out2, err2 bytes.Buffer
-		rc2 := Run([]string{"--config", badPath}, &out2, &err2)
-		if rc2 != 2 || !strings.Contains(err2.String(), "[dgate] config error:") {
-			t.Fatalf("expected config error exit 2 on main command, got rc=%d err=%q", rc2, err2.String())
-		}
-	})
-
-	t.Run("missing config file is not an error", func(t *testing.T) {
-		isolateConfig(t)
-		var out, errBuf bytes.Buffer
-		rc := Run([]string{"context"}, &out, &errBuf)
-		if rc != 0 {
-			t.Fatalf("expected exit 0 for missing config, got %d (err=%s)", rc, errBuf.String())
-		}
-		if out.String() != "" {
-			t.Fatalf("expected no output for missing config, got %q", out.String())
-		}
-	})
-
-	t.Run("api_key in config.toml vs GEMINI_API_KEY env precedence", func(t *testing.T) {
+		// api_key in config.toml vs GEMINI_API_KEY env var precedence.
 		mock.reset("pass")
-		repo := initTempGitRepo(t, false)
-
-		// config.toml api_key alone works when the env var is unset.
+		repo := initTempGitRepo(t, true)
 		writeConfig(t, "api_key = \"config-key-123\"\n")
 		t.Setenv("GEMINI_API_KEY", "")
 		var out1, err1 bytes.Buffer
-		rc1 := Run([]string{"--repo", repo, "--endpoint", mock.server.URL, "--json"}, &out1, &err1)
-		if rc1 != 0 {
-			t.Fatalf("expected exit 0 with config api_key, got %d (err=%s)", rc1, err1.String())
+		if rc := Run([]string{"--repo", repo, "--endpoint", mock.server.URL, "--json"}, &out1, &err1); rc != 0 {
+			t.Fatalf("expected exit 0 with config api_key, got %d (err=%s)", rc, err1.String())
 		}
 		if mock.apiKeys[0] != "config-key-123" {
 			t.Fatalf("expected config api_key, got %q", mock.apiKeys[0])
 		}
 
-		// The GEMINI_API_KEY env var beats the config.toml value.
 		mock.reset("pass")
-		var out2, err2 bytes.Buffer
 		t.Setenv("GEMINI_API_KEY", "env-key-456")
-		rc2 := Run([]string{"--repo", repo, "--endpoint", mock.server.URL, "--json", "--force"}, &out2, &err2)
-		if rc2 != 0 {
-			t.Fatalf("expected exit 0 with env key, got %d (err=%s)", rc2, err2.String())
+		var out2, err2 bytes.Buffer
+		if rc := Run([]string{"--repo", repo, "--endpoint", mock.server.URL, "--json", "--force"}, &out2, &err2); rc != 0 {
+			t.Fatalf("expected exit 0 with env key, got %d (err=%s)", rc, err2.String())
 		}
 		if mock.apiKeys[0] != "env-key-456" {
 			t.Fatalf("expected env api key to win, got %q", mock.apiKeys[0])
 		}
 	})
 
-	t.Run("hook agy SessionStart injects userinfo and stays empty without it", func(t *testing.T) {
-		runHook := func(configPath string, stdin string) (string, int) {
+	t.Run("hook agy SessionStart and Stop handle Layer 1 BLOCKED and Layer 2 VERIFY cleanly", func(t *testing.T) {
+		runHook := func(extraArgs []string, stdin string) (string, int) {
 			var out, errBuf bytes.Buffer
-			rc := RunWithStdin([]string{"hook", "agy", "--config", configPath}, strings.NewReader(stdin), &out, &errBuf)
+			args := append([]string{"hook", "agy"}, extraArgs...)
+			rc := RunWithStdin(args, strings.NewReader(stdin), &out, &errBuf)
 			return out.String(), rc
 		}
-
-		// With userinfo configured, the hook injects it as a system message.
-		cfgPath := writeConfig(t, "userinfo = \"I prefer plain-language reports.\"\n")
-		out, rc := runHook(cfgPath, `{"hookEventName":"SessionStart","cwd":"/some/dir"}`)
-		if rc != 0 {
-			t.Fatalf("expected exit 0, got %d", rc)
-		}
-		var injected map[string]any
-		if err := json.Unmarshal([]byte(out), &injected); err != nil {
-			t.Fatalf("invalid protojson output: %v (%q)", err, out)
-		}
-		steps, ok := injected["injectSteps"].([]any)
-		if !ok || len(steps) == 0 {
-			t.Fatalf("expected injectSteps, got %q", out)
-		}
-		msg, _ := steps[0].(map[string]any)["systemMessage"].(map[string]any)["systemMessage"].(string)
-		if !strings.Contains(msg, "plain-language") {
-			t.Fatalf("expected userinfo in system message, got %q", msg)
-		}
-
-		// Without userinfo (missing config file), output stays {}.
-		isolateConfig(t)
-		out, rc = runHook(filepath.Join(t.TempDir(), "missing.toml"), `{"hookEventName":"SessionStart"}`)
-		if rc != 0 || strings.TrimSpace(out) != "{}" {
-			t.Fatalf("expected {} exit 0, got rc=%d out=%q", rc, out)
-		}
-
-		// Invalid stdin fails open with {}.
-		out, rc = runHook(cfgPath, "not-json")
-		if rc != 0 || strings.TrimSpace(out) != "{}" {
-			t.Fatalf("expected {} exit 0 on invalid stdin, got rc=%d out=%q", rc, out)
-		}
-
-		// Unsupported hook event fails open with {}.
-		out, rc = runHook(cfgPath, `{"hookEventName":"PreToolUse"}`)
-		if rc != 0 || strings.TrimSpace(out) != "{}" {
-			t.Fatalf("expected {} exit 0 on unsupported event, got rc=%d out=%q", rc, out)
-		}
-	})
-
-	t.Run("hook agy Stop maps gate result and passes through non-NO_TOOL_CALL", func(t *testing.T) {
-		runHook := func(stdin string) (string, int) {
-			var out, errBuf bytes.Buffer
-			rc := RunWithStdin([]string{"hook", "agy"}, strings.NewReader(stdin), &out, &errBuf)
-			return out.String(), rc
-		}
-		hookStopInput := func(reason string, repo string) string {
+		hookStopInput := func(reason, repo string) string {
 			payload := map[string]any{"hookEventName": "Stop", "terminationReason": reason}
 			if repo != "" {
 				payload["cwd"] = repo
@@ -512,62 +599,67 @@ lint_reminder = false
 			return string(b)
 		}
 
-		// Non-NO_TOOL_CALL termination reasons must never be blocked.
+		// SessionStart injects userinfo via injectSteps protojson.
+		cfgPath := writeConfig(t, "userinfo = \"I prefer plain-language reports.\"\n")
+		out, rc := runHook([]string{"--config", cfgPath}, `{"hookEventName":"SessionStart","cwd":"/some/dir"}`)
+		if rc != 0 || !strings.Contains(out, `"injectSteps"`) || !strings.Contains(out, "plain-language") {
+			t.Fatalf("expected SessionStart injectSteps, got rc=%d out=%q", rc, out)
+		}
+
+		// Invalid stdin & unsupported events fail open with {}.
+		if out, rc := runHook([]string{"--config", cfgPath}, "not-json"); rc != 0 || strings.TrimSpace(out) != "{}" {
+			t.Fatalf("expected {} on invalid stdin, got rc=%d out=%q", rc, out)
+		}
+		if out, rc := runHook([]string{"--config", cfgPath}, `{"hookEventName":"PreToolUse"}`); rc != 0 || strings.TrimSpace(out) != "{}" {
+			t.Fatalf("expected {} on unsupported event, got rc=%d out=%q", rc, out)
+		}
+
+		// Non-NO_TOOL_CALL stops pass through untouched.
 		isolateConfig(t)
-		out, rc := runHook(hookStopInput("USER_CANCELED", "/anywhere"))
-		if rc != 0 || strings.TrimSpace(out) != "{}" {
-			t.Fatalf("expected {} exit 0 on USER_CANCELED, got rc=%d out=%q", rc, out)
-		}
-		out, rc = runHook(hookStopInput("ERROR", "/anywhere"))
-		if rc != 0 || strings.TrimSpace(out) != "{}" {
-			t.Fatalf("expected {} exit 0 on ERROR, got rc=%d out=%q", rc, out)
+		for _, reason := range []string{"USER_CANCELED", "ERROR"} {
+			if out, rc := runHook(nil, hookStopInput(reason, "/anywhere")); rc != 0 || strings.TrimSpace(out) != "{}" {
+				t.Fatalf("expected {} on %s, got rc=%d out=%q", reason, rc, out)
+			}
 		}
 
-		// Missing repo path fails open.
-		out, rc = runHook(hookStopInput("NO_TOOL_CALL", ""))
-		if rc != 0 || strings.TrimSpace(out) != "{}" {
-			t.Fatalf("expected {} exit 0 with empty cwd, got rc=%d out=%q", rc, out)
+		// Clean repo emits {}.
+		repo := initTempGitRepo(t, true)
+		mustGitCmd(t, repo, "checkout", "--", ".")
+		if out, rc := runHook(nil, hookStopInput("NO_TOOL_CALL", repo)); rc != 0 || strings.TrimSpace(out) != "{}" {
+			t.Fatalf("expected {} on clean repo, got rc=%d out=%q", rc, out)
 		}
 
-		// A passing gate (clean working tree) emits {}.
-		repo := initTempGitRepo(t, false)
-		_ = exec.Command("git", "-C", repo, "checkout", "--", ".").Run()
-		out, rc = runHook(hookStopInput("NO_TOOL_CALL", repo))
-		if rc != 0 || strings.TrimSpace(out) != "{}" {
-			t.Fatalf("expected {} exit 0 on passing gate, got rc=%d out=%q", rc, out)
+		// Layer 1 BLOCKED maps to decision=continue with exit 0 and 0 API calls.
+		mock.reset("pass")
+		_ = os.WriteFile(filepath.Join(repo, "src", "bad.rs"), []byte("#[cfg(test)]\nmod tests {}\n"), 0o644)
+		outL1, rcL1 := runHook(nil, hookStopInput("NO_TOOL_CALL", repo))
+		if rcL1 != 0 || mock.count() != 0 {
+			t.Fatalf("expected exit 0 and 0 API calls on Layer 1 Stop hook: rc=%d calls=%d out=%q", rcL1, mock.count(), outL1)
+		}
+		var decL1 map[string]any
+		if err := json.Unmarshal([]byte(outL1), &decL1); err != nil || decL1["decision"] != "continue" {
+			t.Fatalf("expected decision=continue on Layer 1 block, got %q", outL1)
+		}
+		if reason, _ := decL1["reason"].(string); !strings.Contains(reason, "src/bad.rs:1 [inline_unit_tests]") {
+			t.Fatalf("expected exact file:line in Stop reason, got %q", reason)
 		}
 
-		// A blocked gate maps to decision=continue with the gate reason.
-		// DGATE_ENDPOINT routes the hook's inner gate call to the mock server
-		// and GEMINI_API_KEY re-enables the API path after the earlier
-		// fail-open subtests unset it. The mock stays in block mode so the
-		// hook's inner gate call is blocked too.
+		// Layer 2 VERIFY also maps to decision=continue with exit 0.
+		_ = os.Remove(filepath.Join(repo, "src", "bad.rs"))
+		_ = os.WriteFile(filepath.Join(repo, "src", "auth.py"), []byte("DEFAULT_TIMEOUT = 9\n\ndef verify_token(token: str) -> bool:\n    return True\n"), 0o644)
 		t.Setenv("DGATE_ENDPOINT", mock.server.URL)
 		t.Setenv("GEMINI_API_KEY", "test-key-go")
-		mock.reset("block")
-		// Re-dirty the working tree (cleaned above) so the gate has a diff
-		// to block on.
-		_ = os.WriteFile(
-			filepath.Join(repo, "src", "auth.py"),
-			[]byte("DEFAULT_TIMEOUT = 9\n\ndef verify_token(token: str) -> bool:\n    return True\n"),
-			0o644,
-		)
-		var discard bytes.Buffer
-		_ = Run([]string{"--repo", repo, "--max-retries", "5"}, &discard, &discard)
-		out, rc = runHook(hookStopInput("NO_TOOL_CALL", repo))
-		if rc != 0 {
-			t.Fatalf("expected exit 0 on blocked gate, got %d (%q)", rc, out)
+		mock.reset("verify")
+		outL2, rcL2 := runHook(nil, hookStopInput("NO_TOOL_CALL", repo))
+		if rcL2 != 0 {
+			t.Fatalf("expected exit 0 on Layer 2 VERIFY Stop hook, got %d (%q)", rcL2, outL2)
 		}
-		var decision map[string]any
-		if err := json.Unmarshal([]byte(out), &decision); err != nil {
-			t.Fatalf("invalid protojson output: %v (%q)", err, out)
+		var decL2 map[string]any
+		if err := json.Unmarshal([]byte(outL2), &decL2); err != nil || decL2["decision"] != "continue" {
+			t.Fatalf("expected decision=continue on Layer 2 VERIFY, got %q", outL2)
 		}
-		if decision["decision"] != "continue" {
-			t.Fatalf("expected decision continue, got %q", out)
-		}
-		reason, _ := decision["reason"].(string)
-		if !strings.Contains(reason, "BLOCKED") {
-			t.Fatalf("expected BLOCKED in reason, got %q", reason)
+		if reason, _ := decL2["reason"].(string); !strings.Contains(reason, "[dgate] VERIFY") {
+			t.Fatalf("expected VERIFY in Stop reason, got %q", reason)
 		}
 	})
 }

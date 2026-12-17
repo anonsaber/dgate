@@ -17,16 +17,14 @@
 # value). Keep the file private: chmod 600 ~/.config/dgate/config.toml
 #api_key = ""
 
-# High-confidence direct-block threshold in [0, 1] (env: DGATE_THRESHOLD)
+# Layer 2 semantic verification threshold in [0, 1] (env: DGATE_THRESHOLD)
 #threshold = 0.75
-
-# Borderline ask-user threshold in [0, 1] (env: DGATE_ASK_THRESHOLD)
-#ask_threshold = 0.45
 
 # Estimated input token budget per request (env: DGATE_MAX_TOKENS)
 #max_tokens = 37500
 
-# Max consecutive blocks for the same diff before the anti-loop pass (env: DGATE_MAX_RETRIES)
+# Max consecutive Layer 2 VERIFY prompts on the same diff before anti-loop pass
+# (env: DGATE_MAX_RETRIES; does not bypass Layer 1 local deterministic locks)
 #max_retries = 2
 
 # HTTP timeout in seconds (env: DGATE_TIMEOUT)
@@ -35,8 +33,16 @@
 # Emit a stack-specific lint reminder when source code changed (env: DGATE_LINT_REMINDER)
 #lint_reminder = true
 
-# User profile and communication style, injected via `dgate context` on SessionStart
-# and forwarded to the agent on NEEDS_USER_DECISION.
+# Privacy isolation: repositories matching any path prefix or glob run Layer 1
+# local deterministic checks only and NEVER send diffs to any external API.
+# Supports ~, directory prefixes, /** recursive prefixes, and filepath.Match globs.
+#local_only_paths = [
+#  "~/work/private",
+#  "~/clients/**",
+#  "/srv/secret/*",
+#]
+
+# User profile and communication style, injected via `dgate context` on SessionStart.
 # Hard limit: 512 non-whitespace characters (exceeding it exits 2 and blocks).
 userinfo = """
 I am primarily a vibe-coding user without much programming background.
@@ -46,15 +52,22 @@ recommended pick). Handle implementation details directly in code; only
 explain underlying mechanics when I ask.
 """
 
-# Cross-repository personal preference rules.
-# Add a custom rule, or toggle a built-in one with `enabled = false`.
+# Layer 1 local deterministic rule toggles (all enabled by default):
+#[rules.non_english_code_or_comments]
+#enabled = false
+
+#[rules.inline_unit_tests]
+#enabled = false
+
+# Layer 2 built-in semantic rules run in `with_docs` mode by default.
+# To also run undocumented_workaround_or_deviation in doc-less repos:
+#[rules.undocumented_workaround_or_deviation]
+#mode = "all"
+
+# Cross-repository custom Layer 2 semantic rules:
 [rules.prefer_real_e2e_over_mocks]
 mode = "all"
 instructions = "Does the GIT DIFF replace or bypass real end-to-end verification with brittle mocks or stubs?"
 true_description = "Tests mock out core integration paths instead of exercising real end-to-end behavior."
 false_description = "Tests exercise real end-to-end flows or only mock unavoidable external network boundaries."
 hint = "Prefer real end-to-end verification over brittle mocks for core integration paths."
-
-# Disable a built-in rule (example):
-#[rules.inline_or_low_value_tests]
-#enabled = false

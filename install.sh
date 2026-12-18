@@ -25,6 +25,8 @@ set -euo pipefail
 #   DGATE_ENABLE_LAYER2   Enable Layer 2 reminders answer override (y/n)
 #   DGATE_API_KEY         Google AI Studio API key; when set, Layer 2 is
 #                         enabled with this key without prompting for it.
+#   DGATE_SKIP_LAYER2_CHECK  Set to 1/y to skip the post-install live
+#                         Layer 2 API key verification probe.
 
 REPO_SLUG="anonsaber/dgate"
 GITHUB_API="${DGATE_API_URL:-https://api.github.com}"
@@ -269,6 +271,58 @@ json_validate() {
   fi
 }
 
+json_has_dgate_hooks() {
+  # json_has_dgate_hooks <file> <mode> -> 0 if the file already contains all
+  # required dgate hook entries (true no-op detection for idempotency).
+  local file="$1" mode="$2"
+  if [ "$HAS_PYTHON3" -eq 1 ]; then
+    MERGE_MODE="$mode" python3 - "$file" <<'PYEOF'
+import json, sys
+
+mode = os_environ_mode = __import__("os").environ["MERGE_MODE"]
+try:
+    with open(sys.argv[1]) as f:
+        data = json.load(f)
+except Exception:
+    sys.exit(1)
+if not isinstance(data, dict):
+    sys.exit(1)
+
+def has_command(entries, command):
+    return any(isinstance(e, dict) and e.get("command") == command for e in entries)
+
+if mode == "antigravity":
+    block = data.get("dgate")
+    if not isinstance(block, dict):
+        sys.exit(1)
+    for event in ("SessionStart", "Stop"):
+        entries = block.get(event)
+        if not isinstance(entries, list) or not has_command(entries, "dgate hook agy"):
+            sys.exit(1)
+else:  # claude / codex
+    hooks = data.get("hooks")
+    if not isinstance(hooks, dict):
+        sys.exit(1)
+    for event, command in (("SessionStart", "dgate context"), ("Stop", "dgate")):
+        entries = hooks.get(event)
+        if not isinstance(entries, list):
+            sys.exit(1)
+        if not any(isinstance(m, dict) and isinstance(m.get("hooks"), list)
+                   and has_command(m["hooks"], command) for m in entries):
+            sys.exit(1)
+sys.exit(0)
+PYEOF
+  else
+    if [ "$mode" = "antigravity" ]; then
+      jq -e '(.dgate // {} | .SessionStart // [] | map(select(.command? == "dgate hook agy")) | length) > 0
+             and (.dgate // {} | .Stop // [] | map(select(.command? == "dgate hook agy")) | length) > 0' "$file" >/dev/null 2>&1
+    else
+      jq -e '(.hooks // {} | .SessionStart // [] | map(.hooks? // [] | map(select(.command? == "dgate context")) | length) | add // 0) > 0
+             and (.hooks // {} | .Stop // [] | map(.hooks? // [] | map(select(.command? == "dgate")) | length) | add // 0) > 0' "$file" >/dev/null 2>&1
+    fi
+  fi
+}
+
 merge_json_hooks() {
   # merge_json_hooks <file> <mode>  (mode: antigravity | claude | codex)
   # Idempotent merge of the dgate hooks; creates a .bak of an existing file
@@ -292,6 +346,10 @@ merge_json_hooks() {
       err "Fix or remove it manually, then re-run the installer."
       return 1
     fi
+  fi
+  if [ -f "$file" ] && json_has_dgate_hooks "$file" "$mode"; then
+    log "==> ${file} already configured; no changes needed"
+    return 0
   fi
   tmp="$(mktemp)"
   if [ "$HAS_PYTHON3" -eq 1 ]; then
@@ -551,8 +609,71 @@ write_config() {
     log "==> Updated api_key in rules file: ${CONFIG_FILE}"
   else
     chmod 600 "$CONFIG_FILE"
-    log "==> Kept existing rules file: ${CONFIG_FILE} (Layer 1 local-only)"
+    if [ -n "$(top_level_api_key_lineno "$CONFIG_FILE")" ]; then
+      log "==> Kept existing rules file: ${CONFIG_FILE} (existing api_key preserved)"
+    else
+      log "==> Kept existing rules file: ${CONFIG_FILE} (Layer 1 local-only)"
+    fi
   fi
+}
+
+write_probe_config() {
+  # write_probe_config <api-key> -> writes a disposable probe config into
+  # $DOWNLOAD_DIR (never touches the user's real rules file).
+  printf 'api_key = "%s"\n' "$(toml_escape "$1")" >"${DOWNLOAD_DIR}/probe.toml"
+}
+
+run_layer2_probe() {
+  # run_layer2_probe <config-file> -> runs the installed dgate binary against
+  # a disposable probe repo; never touches the user's real dgate state.
+  # Exit codes: 0 (probe passed, API returned a valid decision),
+  #             2 (probe ran and triggered a VERIFY decision - still a valid
+  #                API response, so the key works),
+  #             1 (missing/invalid key, network error, or other failure).
+  local cfg="$1" probe_repo="$DOWNLOAD_DIR/probe/repo" rc=1
+  if ! command -v git >/dev/null 2>&1; then
+    log "==> Skipping Layer 2 live check (git is not installed)"
+    return 3
+  fi
+  rm -rf "${DOWNLOAD_DIR}/probe"
+  mkdir -p "$probe_repo"
+  (
+    cd "$probe_repo"
+    git init -q .
+    git config user.email "probe@dgate.invalid"
+    git config user.name "dgate probe"
+    printf '# Probe\nDefault port is 8080.\n' >README.md
+    mkdir -p src
+    printf 'package main\n\nconst port = 8080\n' >src/main.go
+    git add .
+    git commit -qm "probe base"
+    printf 'package main\n\nconst port = 8080 // unchanged\n' >src/main.go
+  ) || return 1
+  set +e
+  XDG_STATE_HOME="$DOWNLOAD_DIR/state" "${INSTALL_DIR}/dgate" \
+    --strict-api --force --timeout 10 --config "$cfg" --repo "$probe_repo" \
+    >"$DOWNLOAD_DIR/probe_stdout" 2>"$DOWNLOAD_DIR/probe_stderr"
+  rc=$?
+  set -e
+  return "$rc"
+}
+
+layer2_check_enabled() {
+  case "${DGATE_SKIP_LAYER2_CHECK:-}" in
+    1|y|Y) return 1 ;;
+    *)     return 0 ;;
+  esac
+}
+
+report_probe_error() {
+  # report_probe_error -> prints a concise stderr snippet (never the API key).
+  local snippet
+  snippet="$(grep -m1 -E 'api error|skipped|error:' "$DOWNLOAD_DIR/probe_stderr" 2>/dev/null || true)"
+  if [ -z "$snippet" ]; then
+    snippet="$(tail -n 1 "$DOWNLOAD_DIR/probe_stderr" 2>/dev/null || true)"
+  fi
+  snippet="$(printf '%s' "$snippet" | tr -d '\r' | cut -c1-240)"
+  [ -n "$snippet" ] && err "    ${snippet}"
 }
 
 # ---------------------------------------------------------------------------
@@ -628,16 +749,132 @@ if [ "$GIT_DETECTED" -eq 1 ]; then
   fi
 fi
 
+LAYER2_ANSWERED=0
+LAYER2_PROMPT_ENABLED=0
 if [ -n "${DGATE_API_KEY:-}" ] \
    || [ "$(yes_no "${DGATE_ENABLE_LAYER2:-}" "Enable Layer 2 doc & workaround reminders? (needs a free Google AI Studio API key) [y/N] ")" = "y" ]; then
-  API_KEY="${DGATE_API_KEY:-}"
-  if [ -z "$API_KEY" ] && [ -n "$TTY_FD" ]; then
-    API_KEY="$(ask_secret "Enter your Google AI Studio API key (input hidden, Enter to skip): ")"
-    printf '\n' >&2
+  LAYER2_PROMPT_ENABLED=1
+fi
+
+probe_verified_key() {
+  # probe_verified_key <key> -> runs the live probe against a temporary
+  # probe.toml (NOT the real rules file). Returns 0 on success, 1 on failure.
+  write_probe_config "$1"
+  rc=0
+  run_layer2_probe "${DOWNLOAD_DIR}/probe.toml" || rc=$?
+  case "$rc" in
+    0|2) return 0 ;;  # 0 = pass, 2 = VERIFY decision (key works)
+    3)   return 0 ;;  # probe unavailable (no git); accept unverified
+    *)   return 1 ;;
+  esac
+}
+
+if [ "$LAYER2_PROMPT_ENABLED" -eq 1 ]; then
+  if [ -n "${DGATE_API_KEY:-}" ]; then
+    # Non-interactive path: key came from the environment.
+    API_KEY="$DGATE_API_KEY"
+    LAYER2_ANSWERED=1
+    write_config "$API_KEY"
+    if layer2_check_enabled; then
+      rc=0
+      run_layer2_probe "$CONFIG_FILE" || rc=$?
+      case "$rc" in
+        0|2) log "==> Layer 2 live check: OK (API key verified)" ;;
+        3)   : ;;
+        *)
+          log ""
+          err "Warning: Layer 2 live check failed - verify your API key or network; dgate will still work in Layer 1 local-only mode"
+          report_probe_error
+          ;;
+      esac
+    fi
+  else
+    # Interactive path: verify the key BEFORE writing it to the rules file.
+    API_KEY=""
+    if [ -n "$TTY_FD" ]; then
+      attempts=0
+      while [ "$attempts" -lt 3 ]; do
+        if [ "$attempts" -eq 0 ]; then
+          API_KEY="$(ask_secret "Enter your Google AI Studio API key (input hidden, Enter to skip): ")"
+        else
+          API_KEY="$(ask_secret "Key check failed. Re-enter API key (or press Enter to save Layer 1 local-only / keep existing rules): ")"
+        fi
+        printf '\n' >&2
+        if [ -z "$API_KEY" ]; then
+          API_KEY=""
+          break
+        fi
+        if layer2_check_enabled && ! probe_verified_key "$API_KEY"; then
+          log ""
+          err "Warning: Layer 2 live check failed - verify your API key or network; dgate will still work in Layer 1 local-only mode"
+          report_probe_error
+          attempts=$((attempts + 1))
+          if [ "$attempts" -lt 3 ]; then
+            API_KEY=""
+            continue
+          fi
+          API_KEY=""
+        else
+          if layer2_check_enabled; then
+            log "==> Layer 2 live check: OK (API key verified)"
+          fi
+          LAYER2_ANSWERED=1
+          write_config "$API_KEY"
+          break
+        fi
+      done
+    else
+      # No TTY at all: nothing to prompt for; keep Layer 1 only.
+      API_KEY=""
+    fi
+    if [ "$LAYER2_ANSWERED" -eq 0 ]; then
+      # Key never verified: do not write it; fall back to Layer 1 keeping
+      # any existing rules file untouched (or creating a Layer 1-only one).
+      write_config ""
+    fi
   fi
-  write_config "$API_KEY"
 else
+  # Layer 2 not enabled now: still re-check an existing api_key on re-runs.
   write_config ""
+  if layer2_check_enabled && [ -f "$CONFIG_FILE" ] \
+     && [ -n "$(top_level_api_key_lineno "$CONFIG_FILE")" ]; then
+    rc=0
+    run_layer2_probe "$CONFIG_FILE" || rc=$?
+    case "$rc" in
+      0|2) log "==> Layer 2 live check: OK (existing API key verified)" ;;
+      3)   : ;;
+      *)
+        log ""
+        err "Warning: Layer 2 live check failed - verify your API key or network; dgate will still work in Layer 1 local-only mode"
+        report_probe_error
+        if [ -n "$TTY_FD" ] && [ "${DGATE_NONINTERACTIVE:-}" != "y" ] \
+           && [ "${DGATE_NONINTERACTIVE:-}" != "Y" ] && [ "${DGATE_NONINTERACTIVE:-}" != "1" ]; then
+          attempts=0
+          REPLACEMENT_DONE=0
+          while [ "$attempts" -lt 3 ] && [ "$REPLACEMENT_DONE" -eq 0 ]; do
+            API_KEY="$(ask_secret "Key check failed. Re-enter API key (or press Enter to keep existing rules file): ")"
+            printf '\n' >&2
+            if [ -z "$API_KEY" ]; then
+              break
+            fi
+            if probe_verified_key "$API_KEY"; then
+              log "==> Layer 2 live check: OK (API key verified)"
+              write_config "$API_KEY"
+              REPLACEMENT_DONE=1
+            else
+              log ""
+              err "Warning: Layer 2 live check failed - verify your API key or network; dgate will still work in Layer 1 local-only mode"
+              report_probe_error
+              attempts=$((attempts + 1))
+            fi
+          done
+          if [ "$REPLACEMENT_DONE" -eq 0 ]; then
+            log "==> Kept existing rules file unchanged"
+          fi
+        fi
+        ;;
+    esac
+  fi
 fi
 
 log ""

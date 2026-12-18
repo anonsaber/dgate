@@ -3,6 +3,7 @@ package dgate
 import (
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode"
 )
@@ -113,12 +114,43 @@ func (f diffFile) displayPath() string {
 	return f.oldPath
 }
 
+func scanQuotedToken(s string) (token, rest string, ok bool) {
+	if len(s) == 0 || s[0] != '"' {
+		return "", s, false
+	}
+	escaped := false
+	for i := 1; i < len(s); i++ {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if s[i] == '\\' {
+			escaped = true
+			continue
+		}
+		if s[i] == '"' {
+			return s[:i+1], s[i+1:], true
+		}
+	}
+	return s, "", true
+}
+
 func stripDiffPrefix(p string) string {
 	p = strings.TrimSpace(p)
-	if idx := strings.IndexByte(p, '\t'); idx >= 0 {
-		p = p[:idx]
+	if strings.HasPrefix(p, `"`) {
+		if tok, _, ok := scanQuotedToken(p); ok {
+			p = tok
+		}
+		if unq, err := strconv.Unquote(p); err == nil {
+			p = unq
+		} else {
+			p = strings.Trim(p, `"`)
+		}
+	} else {
+		if idx := strings.IndexByte(p, '\t'); idx >= 0 {
+			p = p[:idx]
+		}
 	}
-	p = strings.Trim(p, `"`)
 	if p == "/dev/null" {
 		return "/dev/null"
 	}
@@ -126,6 +158,42 @@ func stripDiffPrefix(p string) string {
 		return p[2:]
 	}
 	return p
+}
+
+// parseDiffGitHeader extracts oldPath and newPath from a `diff --git ...` line,
+// handling filenames containing spaces and git C-quoted paths.
+func parseDiffGitHeader(raw string) (string, string) {
+	rest := strings.TrimSpace(strings.TrimPrefix(raw, "diff --git "))
+	if rest == "" {
+		return "", ""
+	}
+	// Quoted first token (e.g. `"a/my file.go" "b/my file.go"` or `"a/foo" b/bar`).
+	if strings.HasPrefix(rest, `"`) {
+		if first, after, ok := scanQuotedToken(rest); ok {
+			return stripDiffPrefix(first), stripDiffPrefix(after)
+		}
+	}
+	// Fast exact match for unmodified path names (including spaces): `a/<p> b/<p>`.
+	if len(rest) >= 5 && (len(rest)-1)%2 == 0 {
+		mid := (len(rest) - 1) / 2
+		if rest[mid] == ' ' && strings.HasPrefix(rest[:mid], "a/") && strings.HasPrefix(rest[mid+1:], "b/") && rest[2:mid] == rest[mid+3:] {
+			p := rest[2:mid]
+			return p, p
+		}
+	}
+	// Unquoted first token + quoted second token: `a/old name "b/new \"name\""`.
+	if idx := strings.Index(rest, ` "b/`); idx >= 0 {
+		return stripDiffPrefix(rest[:idx]), stripDiffPrefix(rest[idx+1:])
+	}
+	// Unquoted rename/different paths with spaces: `a/old name b/new name`.
+	if idx := strings.Index(rest, " b/"); idx >= 0 {
+		return stripDiffPrefix(rest[:idx]), stripDiffPrefix(rest[idx+1:])
+	}
+	parts := strings.Fields(rest)
+	if len(parts) >= 2 {
+		return stripDiffPrefix(parts[0]), stripDiffPrefix(parts[1])
+	}
+	return "", ""
 }
 
 func parsePositiveInt(s string, fallback int) int {
@@ -168,14 +236,18 @@ func parseUnifiedDiff(diffText string) []diffFile {
 		if strings.HasPrefix(raw, "diff --git ") {
 			flushFile()
 			curFile = &diffFile{}
-			parts := strings.Fields(raw)
-			if len(parts) >= 4 {
-				curFile.oldPath = stripDiffPrefix(parts[2])
-				curFile.newPath = stripDiffPrefix(parts[3])
-			}
+			curFile.oldPath, curFile.newPath = parseDiffGitHeader(raw)
 			continue
 		}
 		if curFile == nil {
+			continue
+		}
+		if strings.HasPrefix(raw, "rename from ") && curHunk == nil {
+			curFile.oldPath = stripDiffPrefix(strings.TrimPrefix(raw, "rename from "))
+			continue
+		}
+		if strings.HasPrefix(raw, "rename to ") && curHunk == nil {
+			curFile.newPath = stripDiffPrefix(strings.TrimPrefix(raw, "rename to "))
 			continue
 		}
 		if strings.HasPrefix(raw, "--- ") && curHunk == nil {
@@ -294,7 +366,7 @@ func isTestFile(relPath string) bool {
 func trimSnippet(s string) string {
 	t := strings.TrimSpace(s)
 	if len(t) > 120 {
-		return t[:117] + "..."
+		return truncateUTF8(t, 117) + "..."
 	}
 	return t
 }
@@ -315,6 +387,7 @@ type lineScanState struct {
 	inRawBacktick     bool
 	inTripleQuote     string // `"""` or `'''` when inside a Python triple-quoted literal
 	tripleIsDocstring bool
+	knownFileContext  bool // true when initialized from full-file scan up to current line
 }
 
 func isPythonDocstringPrefix(before string) bool {
@@ -382,11 +455,16 @@ func splitCodeAndComment(line, ext string, state *lineScanState) (string, string
 		}
 	}
 
-	// Lines that begin with `*` inside a multi-line C-style docblock whose
-	// opening `/*` sits outside the diff hunk are treated as comments.
-	trimmed := strings.TrimSpace(line)
-	if useSlash && (strings.HasPrefix(trimmed, "* ") || trimmed == "*" || strings.HasPrefix(trimmed, "*/")) {
-		return "", line
+	// Fallback heuristic when full-file context is unavailable: lines that
+	// begin with `*` inside a multi-line C-style docblock whose opening `/*`
+	// sits outside the diff hunk are treated as comments. When full-file
+	// context IS known, inBlockComment tracks block comments accurately so
+	// pointer dereference / multiplication lines are not misclassified.
+	if !state.knownFileContext {
+		trimmed := strings.TrimSpace(line)
+		if useSlash && (strings.HasPrefix(trimmed, "* ") || trimmed == "*" || strings.HasPrefix(trimmed, "*/")) {
+			return "", line
+		}
 	}
 
 	inQuote := byte(0)
@@ -783,16 +861,36 @@ func runLocalChecks(repoRoot, revRange string, stagedOnly bool, diffText string,
 		checkInlineTests := isLocalRuleEnabled("inline_unit_tests", fileRules)
 		checkInvariant := isLocalRuleEnabled("invariant_protection", fileRules)
 
-		// Rule 1 & Rule 2 operate on added lines in source files, sharing a
-		// single per-hunk scan state so multi-line comments and strings stay accurate.
+		// Rule 1 & Rule 2 operate on added lines in source files. When the
+		// target file is available, initialize scan state from line 1 up to
+		// each added line so multi-line comments and raw strings remain
+		// accurate across hunks; fall back cleanly to per-hunk state otherwise.
 		if !f.isDeleted && isSourceCodeFile(relPath) {
 			scanEnglish := checkNonEnglish && !isI18nPath(relPath)
 			scanInline := checkInlineTests && !isTestFile(relPath)
 
+			targetLines, hasTarget := readTargetFile(repoRoot, revRange, stagedOnly, relPath)
+			fileState := lineScanState{knownFileContext: hasTarget}
+			scannedLine := 0
+
 			for _, h := range f.hunks {
-				var state lineScanState
+				var hunkState lineScanState
 				for _, ln := range h.added {
-					code, comment := splitCodeAndComment(ln.text, ext, &state)
+					var code, comment string
+					if hasTarget && ln.line >= 1 && ln.line <= len(targetLines) {
+						if ln.line <= scannedLine {
+							fileState = lineScanState{knownFileContext: true}
+							scannedLine = 0
+						}
+						for scannedLine < ln.line-1 {
+							splitCodeAndComment(targetLines[scannedLine], ext, &fileState)
+							scannedLine++
+						}
+						code, comment = splitCodeAndComment(ln.text, ext, &fileState)
+						scannedLine = ln.line
+					} else {
+						code, comment = splitCodeAndComment(ln.text, ext, &hunkState)
+					}
 					if scanEnglish && (hasNonASCIILetter(comment) || hasNonASCIILetter(code)) {
 						findings = append(findings, localFinding{
 							Rule:    "non_english_code_or_comments",

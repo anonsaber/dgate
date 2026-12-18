@@ -15,6 +15,7 @@ set -euo pipefail
 export PATH="$HOME/.local/bin:$PATH"
 
 UPSTREAM="$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)"
+ZERO_SHA="0000000000000000000000000000000000000000"
 
 # Buffer stdin once so every chained hook can read the full ref list.
 STDIN_BUFFER=""
@@ -38,6 +39,45 @@ run_hook() {
   replay_stdin | "$hook" "$@"
 }
 
+check_ref_range() {
+  local local_sha="$1"
+  local remote_sha="$2"
+
+  # Skip pure ref deletions (local_sha is all zeros).
+  if [ "$local_sha" = "$ZERO_SHA" ]; then
+    return 0
+  fi
+
+  if [ "$remote_sha" != "$ZERO_SHA" ]; then
+    dgate --range "${remote_sha}..${local_sha}"
+    return $?
+  fi
+
+  # Brand-new remote ref (remote_sha is all zeros): check every commit on
+  # local_sha not yet reachable from any remote tracking ref.
+  local first_commit
+  first_commit="$(git rev-list --reverse "${local_sha}" --not --remotes 2>/dev/null | head -n 1 || true)"
+  if [ -n "$first_commit" ]; then
+    if git rev-parse --verify -q "${first_commit}^" >/dev/null 2>&1; then
+      dgate --range "${first_commit}^..${local_sha}"
+      return $?
+    fi
+    # Root-commit-only history: diff against Git's empty tree so all new commits are checked.
+    local empty_tree
+    empty_tree="$(git hash-object -t tree /dev/null 2>/dev/null || true)"
+    if [ -n "$empty_tree" ]; then
+      dgate --range "${empty_tree}..${local_sha}"
+      return $?
+    fi
+  fi
+
+  if git rev-parse --verify -q "${local_sha}~1" >/dev/null 2>&1; then
+    dgate --range "${local_sha}~1..${local_sha}"
+  else
+    dgate
+  fi
+}
+
 HOOK_DIR="$(cd "$(dirname "$0")" && pwd -P)"
 
 # 1. Preserved previous global hook, if any.
@@ -55,6 +95,19 @@ if [ -n "$GIT_COMMON_DIR" ] && [ -x "${GIT_COMMON_DIR}/hooks/pre-push" ]; then
 fi
 
 # 3. Finally run dgate.
+if [ -n "$STDIN_BUFFER" ]; then
+  checked_any=0
+  while read -r local_ref local_sha remote_ref remote_sha; do
+    [ -n "${local_ref:-}" ] || continue
+    [ -n "${local_sha:-}" ] && [ -n "${remote_sha:-}" ] || continue
+    checked_any=1
+    check_ref_range "$local_sha" "$remote_sha" || exit $?
+  done < <(replay_stdin)
+  if [ "$checked_any" -eq 1 ]; then
+    exit 0
+  fi
+fi
+
 if [ -n "$UPSTREAM" ]; then
   exec dgate --range "${UPSTREAM}..HEAD"
 elif git rev-parse --verify -q HEAD~1 >/dev/null 2>&1; then

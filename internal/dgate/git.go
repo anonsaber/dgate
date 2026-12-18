@@ -109,7 +109,7 @@ func truncateToTokens(text string, maxTokens int) string {
 	if keep < 0 {
 		keep = 0
 	}
-	return text[:keep] + suffix
+	return truncateUTF8(text, keep) + suffix
 }
 
 func runGit(repo string, args ...string) (int, string, string) {
@@ -415,10 +415,7 @@ func rankAndExtractDocs(repo string, docRels []string, keywords map[string]bool,
 	usedTokens := 0
 
 	for _, c := range chunks {
-		prefix := c.text
-		if len(prefix) > 80 {
-			prefix = prefix[:80]
-		}
+		prefix := truncateUTF8(c.text, 80)
 		sig := c.rel + ":" + prefix
 		if seenChunk[sig] {
 			continue
@@ -483,6 +480,56 @@ func readBaseFile(repo, revRange string, stagedOnly bool, relPath string) (strin
 		return "", false
 	}
 	return out, true
+}
+
+// readTargetFile returns the lines of the new-side (target) file for the active
+// diff mode so Layer 1 can initialize multi-line comment and raw-string scan
+// state accurately up to each hunk's target line.
+func readTargetFile(repo, revRange string, stagedOnly bool, relPath string) ([]string, bool) {
+	if repo == "" || relPath == "" {
+		return nil, false
+	}
+	var content string
+	if revRange != "" {
+		var right string
+		if idx := strings.Index(revRange, "..."); idx >= 0 {
+			right = strings.TrimSpace(revRange[idx+3:])
+			if right == "" {
+				right = "HEAD"
+			}
+		} else if idx := strings.Index(revRange, ".."); idx >= 0 {
+			right = strings.TrimSpace(revRange[idx+2:])
+			if right == "" {
+				right = "HEAD"
+			}
+		}
+		if right != "" {
+			rc, out, _ := runGit(repo, "show", right+":"+filepath.ToSlash(relPath))
+			if rc != 0 {
+				return nil, false
+			}
+			content = out
+		} else {
+			raw, err := os.ReadFile(filepath.Join(repo, filepath.FromSlash(relPath)))
+			if err != nil {
+				return nil, false
+			}
+			content = string(raw)
+		}
+	} else if stagedOnly {
+		rc, out, _ := runGit(repo, "show", ":"+filepath.ToSlash(relPath))
+		if rc != 0 {
+			return nil, false
+		}
+		content = out
+	} else {
+		raw, err := os.ReadFile(filepath.Join(repo, filepath.FromSlash(relPath)))
+		if err != nil {
+			return nil, false
+		}
+		content = string(raw)
+	}
+	return strings.Split(content, "\n"), true
 }
 
 func detectLintReminder(repo string, changedFiles []string) string {

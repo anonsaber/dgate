@@ -53,6 +53,8 @@ type cacheEntry struct {
 	TS     float64 `json:"ts"`
 }
 
+const maxAPIResponseBytes int64 = 4 << 20 // 4 MiB
+
 func callDecisionsAPI(endpoint, apiKey string, payload decisionRequest, timeout time.Duration) (decisionResponse, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -78,15 +80,12 @@ func callDecisionsAPI(endpoint, apiKey string, payload decisionRequest, timeout 
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(resp.Body)
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseBytes))
 	if err != nil {
 		return decisionResponse{}, fmt.Errorf("read response: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		snippet := string(raw)
-		if len(snippet) > 400 {
-			snippet = snippet[:400]
-		}
+		snippet := truncateUTF8(string(raw), 400)
 		return decisionResponse{}, fmt.Errorf("HTTP %d: %s", resp.StatusCode, snippet)
 	}
 
@@ -128,6 +127,31 @@ func saveCache(cachePath string, cache map[string]cacheEntry) {
 	if err != nil {
 		return
 	}
-	_ = os.MkdirAll(filepath.Dir(cachePath), 0o755)
-	_ = os.WriteFile(cachePath, data, 0o600)
+	dir := filepath.Dir(cachePath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(dir, ".dgate_cache-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		return
+	}
+	_ = os.Chmod(tmpPath, 0o600)
+	if err := os.Rename(tmpPath, cachePath); err != nil {
+		return
+	}
+	cleanup = false
 }

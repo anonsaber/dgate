@@ -127,7 +127,7 @@ func sanitizeAuditError(msg, apiKey string) string {
 	s = strings.ReplaceAll(s, "\r", " ")
 	s = strings.ReplaceAll(s, "\n", " ")
 	if len(s) > 240 {
-		s = s[:237] + "..."
+		s = truncateUTF8(s, 237) + "..."
 	}
 	return s
 }
@@ -186,23 +186,25 @@ func appendAuditEvent(s auditSettings, ev auditEvent) {
 	}
 	_ = os.Chmod(dir, 0o700)
 
-	if s.maxBytes > 0 {
-		if info, err := os.Stat(s.path); err == nil && info.Size() >= s.maxBytes {
-			rotated := s.path + ".1"
-			if err := os.Rename(s.path, rotated); err != nil {
-				_ = os.Remove(rotated)
-				_ = os.Rename(s.path, rotated)
+	withAuditFileLock(s.path+".lock", func() {
+		if s.maxBytes > 0 {
+			if info, err := os.Stat(s.path); err == nil && info.Size() >= s.maxBytes {
+				rotated := s.path + ".1"
+				if err := os.Rename(s.path, rotated); err != nil {
+					_ = os.Remove(rotated)
+					_ = os.Rename(s.path, rotated)
+				}
 			}
 		}
-	}
 
-	f, err := os.OpenFile(s.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		return
-	}
-	_ = f.Chmod(0o600)
-	_, _ = f.Write(raw)
-	_ = f.Close()
+		f, err := os.OpenFile(s.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			return
+		}
+		_ = f.Chmod(0o600)
+		_, _ = f.Write(raw)
+		_ = f.Close()
+	})
 }
 
 func readAuditFile(path string) ([]auditEvent, bool) {

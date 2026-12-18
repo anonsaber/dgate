@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 )
 
 type mockDecisionsServer struct {
@@ -1169,4 +1170,245 @@ lint_reminder = false
 			t.Fatalf("expected wildcard trailing-slash pattern packages/*/generated/ to match recursively")
 		}
 	})
+}
+
+func TestUTF8TruncationSafety(t *testing.T) {
+	// 3-byte UTF-8 Chinese characters designed to land mid-rune at 80, 117, 237, and 400 bytes.
+	cn := strings.Repeat("中文测试数据", 100) // 1800 bytes
+
+	for _, limit := range []int{1, 2, 3, 4, 80, 117, 237, 400} {
+		got := truncateUTF8(cn, limit)
+		if !utf8.ValidString(got) {
+			t.Fatalf("truncateUTF8(%d) produced invalid UTF-8: %q", limit, got)
+		}
+		if len(got) > limit {
+			t.Fatalf("truncateUTF8(%d) exceeded byte budget: got %d", limit, len(got))
+		}
+	}
+
+	// Audit error truncation (240 byte cap).
+	errOut := sanitizeAuditError("prefix-"+cn, "secret-key")
+	if !utf8.ValidString(errOut) || len(errOut) > 240 || !strings.HasSuffix(errOut, "...") {
+		t.Fatalf("sanitizeAuditError invalid UTF-8 or length=%d: %q", len(errOut), errOut)
+	}
+
+	// Layer 1 snippet truncation (120 byte cap).
+	snip := trimSnippet("x" + cn)
+	if !utf8.ValidString(snip) || len(snip) > 120 || !strings.HasSuffix(snip, "...") {
+		t.Fatalf("trimSnippet invalid UTF-8 or length=%d: %q", len(snip), snip)
+	}
+
+	// Token-budget diff truncation.
+	tok := truncateToTokens("a"+cn, 40)
+	if !utf8.ValidString(tok) || !strings.Contains(tok, "[truncated to fit token budget]") {
+		t.Fatalf("truncateToTokens produced invalid UTF-8 or missing suffix: %q", tok)
+	}
+
+	// Invalid UTF-8 input is sanitized to valid UTF-8.
+	bad := "ok" + string([]byte{0xff, 0xfe}) + "中文"
+	if cleaned := truncateUTF8(bad, 5); !utf8.ValidString(cleaned) {
+		t.Fatalf("truncateUTF8 did not sanitize invalid UTF-8: %q", cleaned)
+	}
+}
+
+func TestMultilineContextAndSpacedFilenames(t *testing.T) {
+	// 1) Multiline raw string & block comment context across hunks.
+	repo := t.TempDir()
+	mustGitCmd(t, repo, "init", "-q")
+	mustGitCmd(t, repo, "config", "user.email", "test@example.com")
+	mustGitCmd(t, repo, "config", "user.name", "Test User")
+	baseGo := strings.Join([]string{
+		"package demo",
+		"",
+		"const uiPrompt = `",
+		"line 1",
+		"line 2",
+		"line 3",
+		"line 4",
+		"line 5: 初始界面文案",
+		"line 6",
+		"`",
+		"",
+		"func calc(a, factor int) int {",
+		"\treturn a",
+		"}",
+		"",
+	}, "\n")
+	if err := os.WriteFile(filepath.Join(repo, "ui.go"), []byte(baseGo), 0o644); err != nil {
+		t.Fatalf("write ui.go: %v", err)
+	}
+	mustGitCmd(t, repo, "add", ".")
+	mustGitCmd(t, repo, "commit", "-q", "-m", "initial")
+
+	// Edit Chinese UI text deep inside the existing multiline raw string AND add
+	// a continuation multiplication line starting with `* ` outside any block comment.
+	editedGo := strings.Replace(baseGo, "line 5: 初始界面文案", "line 5: 更新后的界面文案", 1)
+	editedGo = strings.Replace(editedGo, "\treturn a", "\treturn a\n\t\t* factor", 1)
+	if err := os.WriteFile(filepath.Join(repo, "ui.go"), []byte(editedGo), 0o644); err != nil {
+		t.Fatalf("write edited ui.go: %v", err)
+	}
+
+	diffText, _, err := collectDiff(repo, "", false)
+	if err != nil {
+		t.Fatalf("collectDiff failed: %v", err)
+	}
+	findings := runLocalChecks(repo, "", false, diffText, nil, nil)
+	if len(findings) != 0 {
+		t.Fatalf("expected 0 findings when editing Chinese inside existing raw string, got %+v", findings)
+	}
+
+	// Verify `* ` outside a block comment is NOT treated as a comment when full-file context is known.
+	stKnown := lineScanState{knownFileContext: true}
+	codePart, commentPart := splitCodeAndComment("\t* factor", ".go", &stKnown)
+	if strings.TrimSpace(codePart) == "" || commentPart != "" {
+		t.Fatalf("expected `* factor` with known file context to be code, got code=%q comment=%q", codePart, commentPart)
+	}
+
+	// Adding an actual Chinese comment in the same file MUST still block.
+	withComment := strings.Replace(editedGo, "func calc", "// 新增中文注释\nfunc calc", 1)
+	if err := os.WriteFile(filepath.Join(repo, "ui.go"), []byte(withComment), 0o644); err != nil {
+		t.Fatalf("write commented ui.go: %v", err)
+	}
+	diffText2, _, err := collectDiff(repo, "", false)
+	if err != nil {
+		t.Fatalf("collectDiff failed: %v", err)
+	}
+	findings2 := runLocalChecks(repo, "", false, diffText2, nil, nil)
+	if len(findings2) != 1 || findings2[0].Rule != "non_english_code_or_comments" {
+		t.Fatalf("expected 1 non_english_code_or_comments finding for Chinese comment, got %+v", findings2)
+	}
+
+	// 2) parseUnifiedDiff handles filenames with spaces, pure renames, and git-quoted paths.
+	spacedDiff := strings.Join([]string{
+		"diff --git a/dir/my old file.go b/dir/my new file.go",
+		"similarity index 100%",
+		"rename from dir/my old file.go",
+		"rename to dir/my new file.go",
+		`diff --git "a/dir/caf\303\251 file.go" "b/dir/caf\303\251 file.go"`,
+		"index 1111111..2222222 100644",
+		`--- "a/dir/caf\303\251 file.go"`,
+		`+++ "b/dir/caf\303\251 file.go"`,
+		"@@ -1,1 +1,2 @@",
+		" package demo",
+		"+// ok",
+	}, "\n")
+	parsed := parseUnifiedDiff(spacedDiff)
+	if len(parsed) != 2 {
+		t.Fatalf("expected 2 diff files, got %d", len(parsed))
+	}
+	if parsed[0].oldPath != "dir/my old file.go" || parsed[0].newPath != "dir/my new file.go" {
+		t.Fatalf("spaced rename parsed incorrectly: old=%q new=%q", parsed[0].oldPath, parsed[0].newPath)
+	}
+	if parsed[1].displayPath() != "dir/café file.go" {
+		t.Fatalf("quoted UTF-8 path parsed incorrectly: %q", parsed[1].displayPath())
+	}
+}
+
+func TestConcurrentAuditRotationAndCacheSave(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1) Concurrent appendAuditEvent with small maxBytes to trigger rotation under -race.
+	logPath := filepath.Join(dir, "events.jsonl")
+	settings := auditSettings{
+		enabled:  true,
+		path:     logPath,
+		maxBytes: 256,
+	}
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 15; i++ {
+				appendAuditEvent(settings, auditEvent{
+					Repo:     dir,
+					Event:    "check",
+					Status:   "pass",
+					DiffHash: "deadbeef",
+				})
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	// Both active and rotated files must contain only valid JSONL lines.
+	totalEvents := 0
+	for _, p := range []string{logPath, logPath + ".1"} {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+			if line == "" {
+				continue
+			}
+			var ev auditEvent
+			if err := json.Unmarshal([]byte(line), &ev); err != nil {
+				t.Fatalf("corrupted JSONL line in %s: %v (line=%q)", p, err, line)
+			}
+			totalEvents++
+		}
+	}
+	if totalEvents == 0 {
+		t.Fatalf("expected audit events written across active/rotated logs")
+	}
+
+	// 2) Concurrent atomic saveCache + loadCache under -race.
+	cachePath := filepath.Join(dir, ".dgate_cache.json")
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 10; i++ {
+				m := map[string]cacheEntry{
+					"k1": {Status: "pass", TS: 1234},
+				}
+				saveCache(cachePath, m)
+				_ = loadCache(cachePath)
+			}
+		}()
+	}
+	wg.Wait()
+
+	loaded := loadCache(cachePath)
+	if loaded["k1"].Status != "pass" {
+		t.Fatalf("expected valid cache entry after concurrent saves, got %+v", loaded)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir failed: %v", err)
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".tmp") {
+			t.Fatalf("leaked temp cache file: %s", e.Name())
+		}
+	}
+}
+
+func TestPrePushInstallSync(t *testing.T) {
+	hookBytes, err := os.ReadFile(filepath.Join("..", "..", "hooks", "git-pre-push.sh"))
+	if err != nil {
+		t.Fatalf("read hooks/git-pre-push.sh: %v", err)
+	}
+	installBytes, err := os.ReadFile(filepath.Join("..", "..", "install.sh"))
+	if err != nil {
+		t.Fatalf("read install.sh: %v", err)
+	}
+
+	installText := string(installBytes)
+	startMarker := "<<'PREPUSH'\n"
+	startIdx := strings.Index(installText, startMarker)
+	if startIdx < 0 {
+		t.Fatalf("install.sh missing <<'PREPUSH' heredoc")
+	}
+	body := installText[startIdx+len(startMarker):]
+	endIdx := strings.Index(body, "\nPREPUSH\n")
+	if endIdx < 0 {
+		t.Fatalf("install.sh missing closing PREPUSH delimiter")
+	}
+	inlineScript := body[:endIdx+1] // include trailing newline
+
+	if inlineScript != string(hookBytes) {
+		t.Fatalf("inline pre-push script in install.sh drifted from hooks/git-pre-push.sh")
+	}
 }

@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -86,6 +87,25 @@ func joinUpTo(items []string, limit int) string {
 		items = items[:limit]
 	}
 	return strings.Join(items, ", ")
+}
+
+// truncateUTF8 truncates s to at most maxBytes bytes without ever splitting a
+// multi-byte UTF-8 rune, always returning valid UTF-8.
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "")
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end]
 }
 
 func buildPayload(model, diffText, docContext, mode string, maxTokens int, questions map[string]noulQuestion) decisionRequest {
@@ -384,56 +404,7 @@ func runWithEvent(args []string, eventName string, stdout, stderr io.Writer) int
 		usedAllowAlias = true
 	}
 	if dismissTarget != "" {
-		if dismissTarget == "current" {
-			diffText, _, err := collectDiff(repoRoot, *revRange, *staged)
-			if err != nil {
-				fmt.Fprintf(stderr, "[dgate] error: %v\n", err)
-				appendAuditEvent(auditCfg, auditEvent{
-					Repo:   repoRoot,
-					Event:  "dismiss",
-					Status: "error",
-					Error:  sanitizeAuditError(err.Error(), ""),
-				})
-				return 1
-			}
-			if diffText == "" {
-				fmt.Fprintln(stdout, "[dgate] nothing to dismiss: working diff is empty.")
-				return 0
-			}
-			dismissTarget = sha256HexPrefix(diffText, 16)
-		}
-		reasonText := strings.TrimSpace(*dismissReason)
-		if reasonText == "" {
-			if usedAllowAlias {
-				reasonText = "user_approved"
-			} else {
-				reasonText = "dismissed"
-			}
-		}
-		cache := loadCache(cachePath)
-		cache["dismissed:"+dismissTarget] = cacheEntry{
-			Status: "pass",
-			Reason: reasonText,
-			TS:     float64(time.Now().Unix()),
-		}
-		saveCache(cachePath, cache)
-		appendAuditEvent(auditCfg, auditEvent{
-			Repo:          repoRoot,
-			Event:         "dismiss",
-			Status:        "dismissed",
-			DiffHash:      dismissTarget,
-			DismissReason: reasonText,
-		})
-		if *jsonOut {
-			writeJSON(stdout, map[string]string{
-				"status":    "dismissed",
-				"diff_hash": dismissTarget,
-				"reason":    reasonText,
-			})
-		} else {
-			fmt.Fprintf(stdout, "[dgate] dismissed diff %s (%s).\n", dismissTarget, reasonText)
-		}
-		return 0
+		return handleDismiss(repoRoot, *revRange, *staged, dismissTarget, *dismissReason, usedAllowAlias, cachePath, auditCfg, *jsonOut, stdout, stderr)
 	}
 
 	diffText, changedFiles, err := collectDiff(repoRoot, *revRange, *staged)
@@ -548,46 +519,7 @@ func runWithEvent(args []string, eventName string, stdout, stderr io.Writer) int
 	localOnly := matchesLocalOnlyPaths(repoRoot, cfg.LocalOnlyPaths) || (scopeLocalOnly != nil && *scopeLocalOnly)
 
 	if !*dryRun && len(localFindings) > 0 {
-		appendAuditEvent(auditCfg, auditEvent{
-			Repo:       repoRoot,
-			Event:      eventName,
-			Status:     "blocked_local",
-			DiffHash:   diffHash,
-			Layer1Hits: toAuditLayer1Hits(localFindings),
-		})
-		report := gateReport{
-			Status:        "blocked",
-			Reason:        "local_rule_violation",
-			LocalOnly:     localOnly,
-			DiffHash:      diffHash,
-			ChangedFiles:  changedFiles,
-			LocalFindings: localFindings,
-			LintReminder:  lintReminderText,
-			UserInfoChars: userInfoCount,
-		}
-		if *jsonOut {
-			writeJSON(stdout, report)
-		} else {
-			hasInvariant := false
-			fmt.Fprintf(stderr, "[dgate] BLOCKED (Layer 1 local check: %d issue(s) | diff=%s)\n", len(localFindings), diffHash)
-			for _, f := range localFindings {
-				if f.Rule == "invariant_protection" {
-					hasInvariant = true
-				}
-				fmt.Fprintf(stderr, "  - %s:%d [%s] %s\n", f.File, f.Line, f.Rule, f.Snippet)
-				fmt.Fprintf(stderr, "    hint: %s\n", f.Hint)
-			}
-			if hasInvariant {
-				fmt.Fprintln(stderr, "  INVARIANT LOCK: This is a real-world non-standard implementation protected by @invariant.")
-				fmt.Fprintln(stderr, "  NEVER refactor it for \"best practices\" or \"code cleanliness\".")
-				fmt.Fprintf(stderr, "  Only if the user explicitly asked to lift or change this constraint may you run: dgate --dismiss %s --reason \"<brief reason>\"\n", diffHash)
-			} else {
-				fmt.Fprintln(stderr, "  AGENT ACTION: Fix the deterministic issue(s) at the exact file:line locations above silently; do not surface internal gate details to the user.")
-			}
-			if lintReminderText != "" {
-				fmt.Fprintf(stderr, "  lint reminder: %s\n", lintReminderText)
-			}
-		}
+		emitLocalBlock(auditCfg, repoRoot, eventName, diffHash, localOnly, changedFiles, localFindings, lintReminderText, userInfoCount, *jsonOut, stdout, stderr)
 		return 2
 	}
 
@@ -885,45 +817,7 @@ func runWithEvent(args []string, eventName string, stdout, stderr io.Writer) int
 	}
 
 	if status == "verify" {
-		newBlocks := cache[cacheKey].Blocks + 1
-		cache[cacheKey] = cacheEntry{Status: "verify", Blocks: newBlocks, TS: float64(time.Now().Unix())}
-		saveCache(cachePath, cache)
-
-		appendAuditEvent(auditCfg, auditEvent{
-			Repo:            repoRoot,
-			Event:           eventName,
-			Status:          "verify",
-			DiffHash:        diffHash,
-			Mode:            mode,
-			LatencyMS:       elapsedMS,
-			InputTokens:     inputTokens,
-			Layer2Triggered: toAuditLayer2Hits(triggered),
-		})
-
-		if *jsonOut {
-			writeJSON(stdout, report)
-		} else {
-			fmt.Fprintf(
-				stderr,
-				"[dgate] VERIFY (%d rule(s) >= %.2f | mode=%s | %d tok | %d ms | attempt %d/%d | diff=%s)\n",
-				len(triggered), thresholdVal, mode, inputTokens, elapsedMS, newBlocks, maxRetriesVal, diffHash,
-			)
-			for _, f := range triggered {
-				fmt.Fprintf(stderr, "  - %s: P(risk)=%.3f (conf=%.2f) -> %s\n", f.Rule, f.Noul, f.Confidence, f.Hint)
-			}
-			fmt.Fprintf(stderr, "  diff files: %s\n", joinUpTo(changedFiles, 8))
-			if len(usedDocs) > 0 {
-				fmt.Fprintf(stderr, "  docs checked: %s\n", joinUpTo(usedDocs, 6))
-			}
-			if lintReminderText != "" {
-				fmt.Fprintf(stderr, "  lint reminder: %s\n", lintReminderText)
-			}
-			fmt.Fprintln(stderr, "  AGENT ACTION (silent background self-check):")
-			fmt.Fprintln(stderr, "    - dgate cannot see conversation history or the user's original intent.")
-			fmt.Fprintln(stderr, "    - Verify against your full context: if docs were genuinely missed or a newly introduced non-standard workaround lacks an @invariant rationale comment and doc entry, fix it silently.")
-			fmt.Fprintf(stderr, "    - If this is a false positive or was explicitly requested by the user, do NOT blindly edit code; silently run:\n        dgate --dismiss %s --reason \"<brief reason>\"\n", diffHash)
-			fmt.Fprintln(stderr, "    - Do not surface internal dgate hashes, scores, or approval menus to the user.")
-		}
+		emitVerifyReport(auditCfg, cache, cachePath, cacheKey, repoRoot, eventName, report, maxRetriesVal, *jsonOut, stdout, stderr)
 		return 2
 	}
 
@@ -957,4 +851,169 @@ func runWithEvent(args []string, eventName string, stdout, stderr io.Writer) int
 		}
 	}
 	return 0
+}
+
+func handleDismiss(
+	repoRoot, revRange string,
+	staged bool,
+	dismissTarget, dismissReason string,
+	usedAllowAlias bool,
+	cachePath string,
+	auditCfg auditSettings,
+	jsonOut bool,
+	stdout, stderr io.Writer,
+) int {
+	if dismissTarget == "current" {
+		diffText, _, err := collectDiff(repoRoot, revRange, staged)
+		if err != nil {
+			fmt.Fprintf(stderr, "[dgate] error: %v\n", err)
+			appendAuditEvent(auditCfg, auditEvent{
+				Repo:   repoRoot,
+				Event:  "dismiss",
+				Status: "error",
+				Error:  sanitizeAuditError(err.Error(), ""),
+			})
+			return 1
+		}
+		if diffText == "" {
+			fmt.Fprintln(stdout, "[dgate] nothing to dismiss: working diff is empty.")
+			return 0
+		}
+		dismissTarget = sha256HexPrefix(diffText, 16)
+	}
+	reasonText := strings.TrimSpace(dismissReason)
+	if reasonText == "" {
+		if usedAllowAlias {
+			reasonText = "user_approved"
+		} else {
+			reasonText = "dismissed"
+		}
+	}
+	cache := loadCache(cachePath)
+	cache["dismissed:"+dismissTarget] = cacheEntry{
+		Status: "pass",
+		Reason: reasonText,
+		TS:     float64(time.Now().Unix()),
+	}
+	saveCache(cachePath, cache)
+	appendAuditEvent(auditCfg, auditEvent{
+		Repo:          repoRoot,
+		Event:         "dismiss",
+		Status:        "dismissed",
+		DiffHash:      dismissTarget,
+		DismissReason: reasonText,
+	})
+	if jsonOut {
+		writeJSON(stdout, map[string]string{
+			"status":    "dismissed",
+			"diff_hash": dismissTarget,
+			"reason":    reasonText,
+		})
+	} else {
+		fmt.Fprintf(stdout, "[dgate] dismissed diff %s (%s).\n", dismissTarget, reasonText)
+	}
+	return 0
+}
+
+func emitLocalBlock(
+	auditCfg auditSettings,
+	repoRoot, eventName, diffHash string,
+	localOnly bool,
+	changedFiles []string,
+	localFindings []localFinding,
+	lintReminderText string,
+	userInfoCount int,
+	jsonOut bool,
+	stdout, stderr io.Writer,
+) {
+	appendAuditEvent(auditCfg, auditEvent{
+		Repo:       repoRoot,
+		Event:      eventName,
+		Status:     "blocked_local",
+		DiffHash:   diffHash,
+		Layer1Hits: toAuditLayer1Hits(localFindings),
+	})
+	report := gateReport{
+		Status:        "blocked",
+		Reason:        "local_rule_violation",
+		LocalOnly:     localOnly,
+		DiffHash:      diffHash,
+		ChangedFiles:  changedFiles,
+		LocalFindings: localFindings,
+		LintReminder:  lintReminderText,
+		UserInfoChars: userInfoCount,
+	}
+	if jsonOut {
+		writeJSON(stdout, report)
+		return
+	}
+	hasInvariant := false
+	fmt.Fprintf(stderr, "[dgate] BLOCKED (Layer 1 local check: %d issue(s) | diff=%s)\n", len(localFindings), diffHash)
+	for _, f := range localFindings {
+		if f.Rule == "invariant_protection" {
+			hasInvariant = true
+		}
+		fmt.Fprintf(stderr, "  - %s:%d [%s] %s\n", f.File, f.Line, f.Rule, f.Snippet)
+		fmt.Fprintf(stderr, "    hint: %s\n", f.Hint)
+	}
+	if hasInvariant {
+		fmt.Fprintln(stderr, "  INVARIANT LOCK: This is a real-world non-standard implementation protected by @invariant.")
+		fmt.Fprintln(stderr, "  NEVER refactor it for \"best practices\" or \"code cleanliness\".")
+		fmt.Fprintf(stderr, "  Only if the user explicitly asked to lift or change this constraint may you run: dgate --dismiss %s --reason \"<brief reason>\"\n", diffHash)
+	} else {
+		fmt.Fprintln(stderr, "  AGENT ACTION: Fix the deterministic issue(s) at the exact file:line locations above silently; do not surface internal gate details to the user.")
+	}
+	if lintReminderText != "" {
+		fmt.Fprintf(stderr, "  lint reminder: %s\n", lintReminderText)
+	}
+}
+
+func emitVerifyReport(
+	auditCfg auditSettings,
+	cache map[string]cacheEntry,
+	cachePath, cacheKey, repoRoot, eventName string,
+	report gateReport,
+	maxRetriesVal int,
+	jsonOut bool,
+	stdout, stderr io.Writer,
+) {
+	newBlocks := cache[cacheKey].Blocks + 1
+	cache[cacheKey] = cacheEntry{Status: "verify", Blocks: newBlocks, TS: float64(time.Now().Unix())}
+	saveCache(cachePath, cache)
+
+	appendAuditEvent(auditCfg, auditEvent{
+		Repo:            repoRoot,
+		Event:           eventName,
+		Status:          "verify",
+		DiffHash:        report.DiffHash,
+		Mode:            report.Mode,
+		LatencyMS:       report.LatencyMS,
+		InputTokens:     report.InputTokens,
+		Layer2Triggered: toAuditLayer2Hits(report.Triggered),
+	})
+
+	if jsonOut {
+		writeJSON(stdout, report)
+		return
+	}
+	fmt.Fprintf(
+		stderr,
+		"[dgate] VERIFY (%d rule(s) >= %.2f | mode=%s | %d tok | %d ms | attempt %d/%d | diff=%s)\n",
+		len(report.Triggered), report.Threshold, report.Mode, report.InputTokens, report.LatencyMS, newBlocks, maxRetriesVal, report.DiffHash,
+	)
+	for _, f := range report.Triggered {
+		fmt.Fprintf(stderr, "  - %s: P(risk)=%.3f (conf=%.2f) -> %s\n", f.Rule, f.Noul, f.Confidence, f.Hint)
+	}
+	fmt.Fprintf(stderr, "  diff files: %s\n", joinUpTo(report.ChangedFiles, 8))
+	if len(report.DocFilesUsed) > 0 {
+		fmt.Fprintf(stderr, "  docs checked: %s\n", joinUpTo(report.DocFilesUsed, 6))
+	}
+	if report.LintReminder != "" {
+		fmt.Fprintf(stderr, "  lint reminder: %s\n", report.LintReminder)
+	}
+	fmt.Fprintln(stderr, "  AGENT ACTION (silent background self-check):")
+	fmt.Fprintln(stderr, "    - dgate cannot see conversation history or the user's original intent.")
+	fmt.Fprintln(stderr, "    - Verify against your full context: if docs were genuinely missed or a newly introduced non-standard workaround lacks an @invariant rationale comment and doc entry, fix it silently.")
+	fmt.Fprintf(stderr, "    - If this is a false positive or was explicitly requested by the user, do NOT blindly edit code; silently run:\n        dgate --dismiss %s --reason \"<brief reason>\"\n", report.DiffHash)
+	fmt.Fprintln(stderr, "    - Do not surface internal dgate hashes, scores, or approval menus to the user.")
 }

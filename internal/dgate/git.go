@@ -21,6 +21,10 @@ const (
 	maxTargetFileBytes int64 = 512 << 10 // 512 KiB defensive cap for Layer 1 context scanning
 )
 
+// diffPathChunkSize bounds the number of path arguments passed to a single
+// `git diff -- <paths...>` invocation so huge commits never hit ARG_MAX / E2BIG.
+var diffPathChunkSize = 200
+
 var noiseFileNames = map[string]bool{
 	"package-lock.json": true,
 	"yarn.lock":         true,
@@ -222,8 +226,9 @@ func collectDiff(repo, revRange string, stagedOnly bool) (string, []string, erro
 		return "", nil, fmt.Errorf("git diff failed: %s", strings.TrimSpace(errNames))
 	}
 
+	allNames := splitNonEmptyLines(namesOut)
 	var keptFiles []string
-	for _, f := range splitNonEmptyLines(namesOut) {
+	for _, f := range allNames {
 		if !isNoisePath(f) {
 			keptFiles = append(keptFiles, f)
 		}
@@ -231,14 +236,37 @@ func collectDiff(repo, revRange string, stagedOnly bool) (string, []string, erro
 
 	var diffParts []string
 	if len(keptFiles) > 0 {
-		diffArgs := append(append([]string{}, baseArgs...), "--")
-		diffArgs = append(diffArgs, keptFiles...)
-		rcDiff, diffOut, errDiff := runGit(repo, diffArgs...)
-		if rcDiff != 0 {
-			return "", nil, fmt.Errorf("git diff failed: %s", strings.TrimSpace(errDiff))
+		chunkSize := diffPathChunkSize
+		if chunkSize <= 0 {
+			chunkSize = 200
 		}
-		if strings.TrimSpace(diffOut) != "" {
-			diffParts = append(diffParts, strings.TrimSpace(diffOut))
+		if len(keptFiles) == len(allNames) && len(keptFiles) > chunkSize {
+			// No noise files to exclude; run git diff directly without a huge path list.
+			rcDiff, diffOut, errDiff := runGit(repo, baseArgs...)
+			if rcDiff != 0 {
+				return "", nil, fmt.Errorf("git diff failed: %s", strings.TrimSpace(errDiff))
+			}
+			if strings.TrimSpace(diffOut) != "" {
+				diffParts = append(diffParts, strings.TrimSpace(diffOut))
+			}
+		} else {
+			for start := 0; start < len(keptFiles); start += chunkSize {
+				end := start + chunkSize
+				if end > len(keptFiles) {
+					end = len(keptFiles)
+				}
+				diffArgs := make([]string, 0, len(baseArgs)+1+(end-start))
+				diffArgs = append(diffArgs, baseArgs...)
+				diffArgs = append(diffArgs, "--")
+				diffArgs = append(diffArgs, keptFiles[start:end]...)
+				rcDiff, diffOut, errDiff := runGit(repo, diffArgs...)
+				if rcDiff != 0 {
+					return "", nil, fmt.Errorf("git diff failed: %s", strings.TrimSpace(errDiff))
+				}
+				if strings.TrimSpace(diffOut) != "" {
+					diffParts = append(diffParts, strings.TrimSpace(diffOut))
+				}
+			}
 		}
 	}
 

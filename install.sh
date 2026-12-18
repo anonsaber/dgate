@@ -128,7 +128,7 @@ curl_fetch() {
   local url="$1"
   shift
   case "$url" in
-    https://*) curl -fsSL --proto '=https' --tlsv1.2 "$@" "$url" ;;
+    https://*) curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 "$@" "$url" ;;
     http://*)  curl -fsSL "$@" "$url" ;;
     *)         die "Unsupported URL scheme: ${url} (expected https:// or http://)" ;;
   esac
@@ -503,7 +503,8 @@ install_git_hook() {
   if [ -f "$hook_src" ]; then
     cp "$hook_src" "${hooks_dir}/pre-push"
   else
-    # Piped execution has no repo checkout at hand: write the hook inline.
+    # Intentionally inlined so `curl | bash` works without a repo checkout;
+    # kept byte-for-byte in sync with hooks/git-pre-push.sh by TestPrePushInstallSync.
     cat >"${hooks_dir}/pre-push" <<'PREPUSH'
 #!/usr/bin/env bash
 set -euo pipefail

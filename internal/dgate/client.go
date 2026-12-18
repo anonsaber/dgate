@@ -2,6 +2,7 @@ package dgate
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -55,13 +56,29 @@ type cacheEntry struct {
 
 const maxAPIResponseBytes int64 = 4 << 20 // 4 MiB
 
+var sharedHTTPClient = newSharedHTTPClient()
+
+func newSharedHTTPClient() *http.Client {
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		return &http.Client{Transport: dt.Clone()}
+	}
+	return &http.Client{}
+}
+
 func callDecisionsAPI(endpoint, apiKey string, payload decisionRequest, timeout time.Duration) (decisionResponse, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return decisionResponse{}, fmt.Errorf("marshal request: %w", err)
 	}
 
-	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
+	ctx := context.Background()
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return decisionResponse{}, fmt.Errorf("build request: %w", err)
 	}
@@ -73,8 +90,7 @@ func callDecisionsAPI(endpoint, apiKey string, payload decisionRequest, timeout 
 	}
 	req.Header.Set("User-Agent", ua)
 
-	client := &http.Client{Timeout: timeout}
-	resp, err := client.Do(req)
+	resp, err := sharedHTTPClient.Do(req)
 	if err != nil {
 		return decisionResponse{}, fmt.Errorf("network error: %w", err)
 	}
@@ -108,6 +124,10 @@ func loadCache(cachePath string) map[string]cacheEntry {
 	return cache
 }
 
+// saveCache persists the local decision/dismissal cache atomically.
+// Cache write failures are intentionally fail-open and silent (always cleaning
+// up any temporary file on error) so read-only .git directories or filesystem
+// hiccups never break `git push` or corrupt strict hook/JSON stdout/stderr contracts.
 func saveCache(cachePath string, cache map[string]cacheEntry) {
 	if len(cache) > 100 {
 		type kv struct {

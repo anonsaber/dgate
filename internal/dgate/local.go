@@ -135,17 +135,24 @@ func scanQuotedToken(s string) (token, rest string, ok bool) {
 	return s, "", true
 }
 
-func stripDiffPrefix(p string) string {
-	p = strings.TrimSpace(p)
+func unquoteGitPath(p string) string {
+	p = strings.TrimRight(p, "\r")
 	if strings.HasPrefix(p, `"`) {
 		if tok, _, ok := scanQuotedToken(p); ok {
 			p = tok
 		}
 		if unq, err := strconv.Unquote(p); err == nil {
-			p = unq
-		} else {
-			p = strings.Trim(p, `"`)
+			return unq
 		}
+		return strings.Trim(p, `"`)
+	}
+	return p
+}
+
+func stripDiffPrefix(p string) string {
+	p = strings.TrimSpace(p)
+	if strings.HasPrefix(p, `"`) {
+		p = unquoteGitPath(p)
 	} else {
 		if idx := strings.IndexByte(p, '\t'); idx >= 0 {
 			p = p[:idx]
@@ -248,11 +255,11 @@ func parseUnifiedDiff(diffText string) []diffFile {
 			continue
 		}
 		if strings.HasPrefix(raw, "rename from ") && curHunk == nil {
-			curFile.oldPath = stripDiffPrefix(strings.TrimPrefix(raw, "rename from "))
+			curFile.oldPath = unquoteGitPath(strings.TrimPrefix(raw, "rename from "))
 			continue
 		}
 		if strings.HasPrefix(raw, "rename to ") && curHunk == nil {
-			curFile.newPath = stripDiffPrefix(strings.TrimPrefix(raw, "rename to "))
+			curFile.newPath = unquoteGitPath(strings.TrimPrefix(raw, "rename to "))
 			continue
 		}
 		if strings.HasPrefix(raw, "--- ") && curHunk == nil {
@@ -387,12 +394,21 @@ func hasNonASCIILetter(s string) bool {
 
 // hasNonEnglishComment checks comment text for non-English scripts while
 // tolerating isolated Greek math symbols (e.g. alpha, delta) and up to two
-// isolated accented Latin loanwords/names in English comments.
+// words containing non-ASCII Latin letters (e.g. accented loanwords/names)
+// on a comment line.
 func hasNonEnglishComment(s string) bool {
 	greekRun := 0
-	nonASCIILatin := 0
+	nonASCIILatinWords := 0
+	wordHasNonASCIILatin := false
 	for _, r := range s {
-		if r <= 0x7F || !unicode.IsLetter(r) {
+		if !unicode.IsLetter(r) {
+			greekRun = 0
+			if !unicode.IsMark(r) {
+				wordHasNonASCIILatin = false
+			}
+			continue
+		}
+		if r <= 0x7F {
 			greekRun = 0
 			continue
 		}
@@ -405,9 +421,12 @@ func hasNonEnglishComment(s string) bool {
 		}
 		greekRun = 0
 		if unicode.Is(unicode.Latin, r) {
-			nonASCIILatin++
-			if nonASCIILatin >= 3 {
-				return true
+			if !wordHasNonASCIILatin {
+				wordHasNonASCIILatin = true
+				nonASCIILatinWords++
+				if nonASCIILatinWords >= 3 {
+					return true
+				}
 			}
 			continue
 		}
@@ -723,6 +742,11 @@ func findInvariantSpans(baseText, ext string) []invariantSpan {
 	return spans
 }
 
+// maxInvariantBlockLines caps how many lines a single @invariant brace or
+// indent block can protect. This is an intentional guardrail so an unbalanced
+// brace or malformed indentation cannot accidentally lock an entire file.
+const maxInvariantBlockLines = 80
+
 func computeProtectedEndIdx(lines []string, codeStartIdx int, ext string) int {
 	n := len(lines)
 
@@ -735,7 +759,7 @@ func computeProtectedEndIdx(lines []string, codeStartIdx int, ext string) int {
 		if maxHeader >= n {
 			maxHeader = n - 1
 		}
-		maxEnd := codeStartIdx + 80
+		maxEnd := codeStartIdx + maxInvariantBlockLines
 		if maxEnd >= n {
 			maxEnd = n - 1
 		}
@@ -803,7 +827,7 @@ func computeProtectedEndIdx(lines []string, codeStartIdx int, ext string) int {
 		var st lineScanState
 		codeOnly, _ := splitCodeAndComment(trimmedStart, ext, &st)
 		if strings.HasSuffix(strings.TrimSpace(codeOnly), ":") {
-			limit := codeStartIdx + 80
+			limit := codeStartIdx + maxInvariantBlockLines
 			if limit >= n {
 				limit = n - 1
 			}

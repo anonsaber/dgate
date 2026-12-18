@@ -2,16 +2,24 @@ package dgate
 
 import (
 	"bytes"
+	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 )
 
-const charsPerToken = 2.4
+const (
+	charsPerToken            = 2.4
+	defaultGitTimeout        = 30 * time.Second
+	maxTargetFileBytes int64 = 512 << 10 // 512 KiB defensive cap for Layer 1 context scanning
+)
 
 var noiseFileNames = map[string]bool{
 	"package-lock.json": true,
@@ -113,7 +121,9 @@ func truncateToTokens(text string, maxTokens int) string {
 }
 
 func runGit(repo string, args ...string) (int, string, string) {
-	cmd := exec.Command("git", args...)
+	ctx, cancel := context.WithTimeout(context.Background(), defaultGitTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = repo
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -121,6 +131,12 @@ func runGit(repo string, args ...string) (int, string, string) {
 	err := cmd.Run()
 	code := 0
 	if err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			if stderr.Len() == 0 {
+				stderr.WriteString("git command timed out")
+			}
+			return 1, stdout.String(), stderr.String()
+		}
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			code = exitErr.ExitCode()
 		} else {
@@ -482,14 +498,48 @@ func readBaseFile(repo, revRange string, stagedOnly bool, relPath string) (strin
 	return out, true
 }
 
+func readLimitedLocalFile(path string, maxBytes int64) (string, bool) {
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() || info.Size() > maxBytes {
+		return "", false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil || int64(len(raw)) > maxBytes {
+		return "", false
+	}
+	return string(raw), true
+}
+
+func readLimitedGitObject(repo, objSpec string, maxBytes int64) (string, bool) {
+	rcSize, sizeOut, _ := runGit(repo, "cat-file", "-s", objSpec)
+	if rcSize != 0 {
+		return "", false
+	}
+	if size, err := strconv.ParseInt(strings.TrimSpace(sizeOut), 10, 64); err != nil || size > maxBytes {
+		return "", false
+	}
+	rc, out, _ := runGit(repo, "show", objSpec)
+	if rc != 0 || int64(len(out)) > maxBytes {
+		return "", false
+	}
+	return out, true
+}
+
 // readTargetFile returns the lines of the new-side (target) file for the active
 // diff mode so Layer 1 can initialize multi-line comment and raw-string scan
-// state accurately up to each hunk's target line.
+// state accurately up to each hunk's target line. Oversized files exceeding
+// maxTargetFileBytes are gracefully skipped so Layer 1 falls back cleanly.
 func readTargetFile(repo, revRange string, stagedOnly bool, relPath string) ([]string, bool) {
 	if repo == "" || relPath == "" {
 		return nil, false
 	}
 	var content string
+	var ok bool
 	if revRange != "" {
 		var right string
 		if idx := strings.Index(revRange, "..."); idx >= 0 {
@@ -504,30 +554,17 @@ func readTargetFile(repo, revRange string, stagedOnly bool, relPath string) ([]s
 			}
 		}
 		if right != "" {
-			rc, out, _ := runGit(repo, "show", right+":"+filepath.ToSlash(relPath))
-			if rc != 0 {
-				return nil, false
-			}
-			content = out
+			content, ok = readLimitedGitObject(repo, right+":"+filepath.ToSlash(relPath), maxTargetFileBytes)
 		} else {
-			raw, err := os.ReadFile(filepath.Join(repo, filepath.FromSlash(relPath)))
-			if err != nil {
-				return nil, false
-			}
-			content = string(raw)
+			content, ok = readLimitedLocalFile(filepath.Join(repo, filepath.FromSlash(relPath)), maxTargetFileBytes)
 		}
 	} else if stagedOnly {
-		rc, out, _ := runGit(repo, "show", ":"+filepath.ToSlash(relPath))
-		if rc != 0 {
-			return nil, false
-		}
-		content = out
+		content, ok = readLimitedGitObject(repo, ":"+filepath.ToSlash(relPath), maxTargetFileBytes)
 	} else {
-		raw, err := os.ReadFile(filepath.Join(repo, filepath.FromSlash(relPath)))
-		if err != nil {
-			return nil, false
-		}
-		content = string(raw)
+		content, ok = readLimitedLocalFile(filepath.Join(repo, filepath.FromSlash(relPath)), maxTargetFileBytes)
+	}
+	if !ok {
+		return nil, false
 	}
 	return strings.Split(content, "\n"), true
 }

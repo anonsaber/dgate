@@ -179,27 +179,38 @@ func matchRepoRelPath(relPath, rawPattern string) bool {
 }
 
 func matchGlobSegments(pathSegs, patSegs []string) bool {
-	if len(patSegs) == 0 {
-		return len(pathSegs) == 0
-	}
-	if patSegs[0] == "**" {
-		// "**" matches zero or more path segments.
-		if matchGlobSegments(pathSegs, patSegs[1:]) {
-			return true
+	m := len(pathSegs)
+	n := len(patSegs)
+	// memo stores 0 = unvisited, 1 = false, 2 = true to guarantee O(m*n) time
+	// even on pathological patterns with repeated "**" segments.
+	memo := make([]uint8, (m+1)*(n+1))
+	var dp func(i, j int) bool
+	dp = func(i, j int) bool {
+		idx := i*(n+1) + j
+		if memo[idx] != 0 {
+			return memo[idx] == 2
 		}
-		if len(pathSegs) > 0 {
-			return matchGlobSegments(pathSegs[1:], patSegs)
+		var res bool
+		switch {
+		case j == n:
+			res = (i == m)
+		case patSegs[j] == "**":
+			// "**" matches zero or more path segments.
+			res = dp(i, j+1) || (i < m && dp(i+1, j))
+		case i == m:
+			res = false
+		default:
+			ok, err := filepath.Match(patSegs[j], pathSegs[i])
+			res = (err == nil && ok && dp(i+1, j+1))
 		}
-		return false
+		if res {
+			memo[idx] = 2
+		} else {
+			memo[idx] = 1
+		}
+		return res
 	}
-	if len(pathSegs) == 0 {
-		return false
-	}
-	ok, err := filepath.Match(patSegs[0], pathSegs[0])
-	if err != nil || !ok {
-		return false
-	}
-	return matchGlobSegments(pathSegs[1:], patSegs[1:])
+	return dp(0, 0)
 }
 
 // resolveFileLocalRules computes the effective Layer 1 rules for a single

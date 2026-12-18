@@ -173,12 +173,17 @@ func parseDiffGitHeader(raw string) (string, string) {
 			return stripDiffPrefix(first), stripDiffPrefix(after)
 		}
 	}
-	// Fast exact match for unmodified path names (including spaces): `a/<p> b/<p>`.
-	if len(rest) >= 5 && (len(rest)-1)%2 == 0 {
-		mid := (len(rest) - 1) / 2
-		if rest[mid] == ' ' && strings.HasPrefix(rest[:mid], "a/") && strings.HasPrefix(rest[mid+1:], "b/") && rest[2:mid] == rest[mid+3:] {
-			p := rest[2:mid]
-			return p, p
+	// Fast exact match for symmetric non-rename headers `a/<p> b/<p>` (including
+	// paths containing spaces or even `" b/"`): stripping leading `a/` leaves
+	// `<p> b/<p>` whose middle 3 bytes are `" b/"` and whose two halves match.
+	if strings.HasPrefix(rest, "a/") {
+		afterA := rest[2:]
+		if len(afterA) >= 5 && (len(afterA)-3)%2 == 0 {
+			half := (len(afterA) - 3) / 2
+			if half > 0 && afterA[half:half+3] == " b/" && afterA[:half] == afterA[half+3:] {
+				p := afterA[:half]
+				return p, p
+			}
 		}
 	}
 	// Unquoted first token + quoted second token: `a/old name "b/new \"name\""`.
@@ -376,6 +381,39 @@ func hasNonASCIILetter(s string) bool {
 		if r > 0x7F && unicode.IsLetter(r) {
 			return true
 		}
+	}
+	return false
+}
+
+// hasNonEnglishComment checks comment text for non-English scripts while
+// tolerating isolated Greek math symbols (e.g. alpha, delta) and up to two
+// isolated accented Latin loanwords/names in English comments.
+func hasNonEnglishComment(s string) bool {
+	greekRun := 0
+	nonASCIILatin := 0
+	for _, r := range s {
+		if r <= 0x7F || !unicode.IsLetter(r) {
+			greekRun = 0
+			continue
+		}
+		if unicode.Is(unicode.Greek, r) {
+			greekRun++
+			if greekRun >= 2 {
+				return true
+			}
+			continue
+		}
+		greekRun = 0
+		if unicode.Is(unicode.Latin, r) {
+			nonASCIILatin++
+			if nonASCIILatin >= 3 {
+				return true
+			}
+			continue
+		}
+		// Any non-Latin, non-Greek letter (CJK, Japanese, Korean, Cyrillic,
+		// Arabic, Hebrew, Thai, Devanagari, etc.) blocks immediately.
+		return true
 	}
 	return false
 }
@@ -891,7 +929,7 @@ func runLocalChecks(repoRoot, revRange string, stagedOnly bool, diffText string,
 					} else {
 						code, comment = splitCodeAndComment(ln.text, ext, &hunkState)
 					}
-					if scanEnglish && (hasNonASCIILetter(comment) || hasNonASCIILetter(code)) {
+					if scanEnglish && (hasNonEnglishComment(comment) || hasNonASCIILetter(code)) {
 						findings = append(findings, localFinding{
 							Rule:    "non_english_code_or_comments",
 							File:    relPath,
@@ -1028,18 +1066,22 @@ func matchLocalOnlyEntry(repoSlash, rawPattern string) bool {
 	pat = expandHomePath(pat)
 	patSlash := filepath.ToSlash(filepath.Clean(pat))
 
-	// Support trailing /** recursive prefix syntax.
+	// Support trailing /** recursive prefix syntax when the prefix itself has no
+	// glob metacharacters (patterns like ~/work/**/private/** fall through to
+	// segment-aware glob matching below).
 	if strings.HasSuffix(patSlash, "/**") {
 		prefix := strings.TrimSuffix(patSlash, "/**")
 		if prefix == "" {
 			return false
 		}
-		for _, p := range canonicalPathCandidates(prefix) {
-			if repoSlash == p || strings.HasPrefix(repoSlash, p+"/") {
-				return true
+		if !strings.ContainsAny(prefix, "*?[") {
+			for _, p := range canonicalPathCandidates(prefix) {
+				if repoSlash == p || strings.HasPrefix(repoSlash, p+"/") {
+					return true
+				}
 			}
+			return false
 		}
-		return false
 	}
 
 	// Plain directory prefix (no glob metacharacters).
@@ -1052,12 +1094,14 @@ func matchLocalOnlyEntry(repoSlash, rawPattern string) bool {
 		return false
 	}
 
-	// Glob matching against repoRoot and each ancestor directory (with
-	// symlink resolution on the pattern's static parent prefix).
+	// Segment-aware glob matching (supporting single-level * and recursive **)
+	// against repoRoot and each ancestor directory, with symlink resolution on
+	// the pattern's static parent prefix.
 	for _, patCand := range expandGlobPatternCandidates(patSlash) {
+		patSegs := strings.Split(patCand, "/")
 		cur := repoSlash
 		for {
-			if ok, err := filepath.Match(patCand, cur); err == nil && ok {
+			if matchGlobSegments(strings.Split(cur, "/"), patSegs) {
 				return true
 			}
 			idx := strings.LastIndexByte(cur, '/')

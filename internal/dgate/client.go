@@ -69,7 +69,7 @@ func callDecisionsAPI(endpoint, apiKey string, payload decisionRequest, timeout 
 	req.Header.Set("x-goog-api-key", apiKey)
 	ua := os.Getenv("DGATE_USER_AGENT")
 	if ua == "" {
-		ua = "dgate/0.2.0"
+		ua = "dgate/" + Version
 	}
 	req.Header.Set("User-Agent", ua)
 

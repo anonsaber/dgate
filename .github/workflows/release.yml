@@ -28,7 +28,7 @@ jobs:
 
       - name: Cross-compile static binaries
         run: |
-          make cross
+          VERSION="${GITHUB_REF_NAME}" make cross
           (cd dist && sha256sum dgate-* > SHA256SUMS.txt)
           ls -lh dist/
 

@@ -11,15 +11,17 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
 type mockDecisionsServer struct {
-	mu       sync.Mutex
-	mode     string
-	requests []decisionRequest
-	apiKeys  []string
-	server   *httptest.Server
+	mu         sync.Mutex
+	mode       string
+	requests   []decisionRequest
+	apiKeys    []string
+	userAgents []string
+	server     *httptest.Server
 }
 
 func newMockDecisionsServer() *mockDecisionsServer {
@@ -31,6 +33,7 @@ func newMockDecisionsServer() *mockDecisionsServer {
 		m.mu.Lock()
 		m.requests = append(m.requests, req)
 		m.apiKeys = append(m.apiKeys, r.Header.Get("x-goog-api-key"))
+		m.userAgents = append(m.userAgents, r.Header.Get("User-Agent"))
 		mode := m.mode
 		m.mu.Unlock()
 
@@ -1410,5 +1413,119 @@ func TestPrePushInstallSync(t *testing.T) {
 
 	if inlineScript != string(hookBytes) {
 		t.Fatalf("inline pre-push script in install.sh drifted from hooks/git-pre-push.sh")
+	}
+}
+
+func TestVersionCLIAndUserAgent(t *testing.T) {
+	origVersion := Version
+	Version = "v1.2.3-test"
+	defer func() { Version = origVersion }()
+
+	for _, args := range [][]string{{"--version"}, {"-version"}, {"version"}} {
+		var stdout, stderr bytes.Buffer
+		rc := Run(args, &stdout, &stderr)
+		if rc != 0 {
+			t.Fatalf("Run(%v) exited %d, stderr=%s", args, rc, stderr.String())
+		}
+		if got := strings.TrimSpace(stdout.String()); got != "dgate v1.2.3-test" {
+			t.Fatalf("Run(%v) stdout=%q, want %q", args, got, "dgate v1.2.3-test")
+		}
+	}
+
+	mock := newMockDecisionsServer()
+	defer mock.server.Close()
+
+	t.Setenv("DGATE_USER_AGENT", "")
+	payload := buildPayload("gemini-decision-2", "+x := 1", "doc content", "with_docs", 4000, map[string]noulQuestion{
+		"q1": {Type: "noul", Instructions: "check"},
+	})
+	if len(payload.Input) != 2 || !strings.Contains(payload.Input[0].Text, "<untrusted_git_diff>") || !strings.Contains(payload.Input[1].Text, "<untrusted_repo_docs>") {
+		t.Fatalf("expected untrusted framing delimiters in buildPayload, got %+v", payload.Input)
+	}
+	if _, err := callDecisionsAPI(mock.server.URL, "test-key", payload, 5*time.Second); err != nil {
+		t.Fatalf("callDecisionsAPI failed: %v", err)
+	}
+	if len(mock.userAgents) != 1 || mock.userAgents[0] != "dgate/v1.2.3-test" {
+		t.Fatalf("expected User-Agent dgate/v1.2.3-test, got %v", mock.userAgents)
+	}
+}
+
+func TestParseDiffHeaderWithBSlashAndReadTargetCap(t *testing.T) {
+	oldP, newP := parseDiffGitHeader("diff --git a/dir b/file.go b/dir b/file.go")
+	if oldP != "dir b/file.go" || newP != "dir b/file.go" {
+		t.Fatalf("symmetric path containing ' b/' parsed as old=%q new=%q", oldP, newP)
+	}
+
+	repo := t.TempDir()
+	smallRel := "small.go"
+	if err := os.WriteFile(filepath.Join(repo, smallRel), []byte("package main\nfunc ok() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if lines, ok := readTargetFile(repo, "", false, smallRel); !ok || len(lines) < 2 {
+		t.Fatalf("expected small target file to read cleanly, ok=%v len=%d", ok, len(lines))
+	}
+
+	bigRel := "huge.go"
+	bigData := bytes.Repeat([]byte("a"), int(maxTargetFileBytes)+1024)
+	if err := os.WriteFile(filepath.Join(repo, bigRel), bigData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := readTargetFile(repo, "", false, bigRel); ok {
+		t.Fatalf("expected oversized target file (>%d bytes) to be skipped", maxTargetFileBytes)
+	}
+}
+
+func TestLocalOnlyMiddleDoubleStarAndGlobSpeed(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	homeSlash := filepath.ToSlash(home)
+
+	pat := "~/work/**/private"
+	if !matchLocalOnlyEntry(homeSlash+"/work/private", pat) {
+		t.Fatalf("expected %q to match zero-segment middle **", homeSlash+"/work/private")
+	}
+	if !matchLocalOnlyEntry(homeSlash+"/work/a/b/private", pat) {
+		t.Fatalf("expected %q to match multi-segment middle **", homeSlash+"/work/a/b/private")
+	}
+	if !matchLocalOnlyEntry(homeSlash+"/work/a/private/subrepo", pat) {
+		t.Fatalf("expected %q to match descendant under middle **", homeSlash+"/work/a/private/subrepo")
+	}
+	if matchLocalOnlyEntry(homeSlash+"/work/a/public", pat) {
+		t.Fatalf("expected %q not to match %q", homeSlash+"/work/a/public", pat)
+	}
+
+	// Pathological repeated ** pattern that would blow up exponentially without memoization.
+	pathSegs := make([]string, 30)
+	for i := range pathSegs {
+		pathSegs[i] = "a"
+	}
+	patSegs := []string{"**", "**", "**", "**", "**", "**", "**", "**", "**", "**", "b"}
+	start := time.Now()
+	if matchGlobSegments(pathSegs, patSegs) {
+		t.Fatalf("expected mismatch for trailing 'b'")
+	}
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("matchGlobSegments took too long (%v); memoization missing or broken", elapsed)
+	}
+}
+
+func TestNonEnglishCommentTolerance(t *testing.T) {
+	if hasNonEnglishComment(" EMA factor α = 0.2 (naïve)") {
+		t.Fatalf("expected isolated Greek math symbol and accented loanword in comment to pass")
+	}
+	if hasNonEnglishComment(" naïve implementation by José, Δt") {
+		t.Fatalf("expected isolated accented loanword/name and Δt in comment to pass")
+	}
+	if !hasNonEnglishComment(" 中文注释") {
+		t.Fatalf("expected CJK comment to block")
+	}
+	if !hasNonEnglishComment(" αυτό είναι ελληνικά") {
+		t.Fatalf("expected multi-letter Greek word in comment to block")
+	}
+	if !hasNonEnglishComment(" Vérifie la validité de la requête") {
+		t.Fatalf("expected comment with 3+ non-ASCII Latin letters to block")
+	}
+	if !hasNonASCIILetter("const α = 0.2") {
+		t.Fatalf("expected non-ASCII code identifier to remain strictly blocked")
 	}
 }

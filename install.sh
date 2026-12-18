@@ -121,6 +121,19 @@ esac
 ASSET="dgate-${os}-${arch}"
 log "==> Detected platform: ${os}/${arch}"
 
+curl_fetch() {
+  # curl_fetch <url> [extra curl args...]
+  # Enforce HTTPS + TLS >= 1.2 for https:// URLs while still permitting
+  # explicit http:// overrides (e.g. local mock servers in tests).
+  local url="$1"
+  shift
+  case "$url" in
+    https://*) curl -fsSL --proto '=https' --tlsv1.2 "$@" "$url" ;;
+    http://*)  curl -fsSL "$@" "$url" ;;
+    *)         die "Unsupported URL scheme: ${url} (expected https:// or http://)" ;;
+  esac
+}
+
 # ---------------------------------------------------------------------------
 # Version resolution: DGATE_VERSION > latest stable > latest pre-release
 # ---------------------------------------------------------------------------
@@ -128,16 +141,16 @@ fetch_latest_release_tag() {
   # Try the latest stable release first; fall back to the newest release
   # (which may be a pre-release) when no stable release exists yet.
   local tag
-  tag="$(curl -fsSL -H 'Accept: application/vnd.github+json' \
-    "${GITHUB_API}/repos/${REPO_SLUG}/releases/latest" 2>/dev/null \
+  tag="$(curl_fetch "${GITHUB_API}/repos/${REPO_SLUG}/releases/latest" \
+    -H 'Accept: application/vnd.github+json' 2>/dev/null \
     | extract_tag_single)" || tag=""
   if [ -n "$tag" ]; then
     printf '%s' "$tag"
     return 0
   fi
   printf '%s\n' "==> No stable release found; falling back to the latest pre-release" >&2
-  tag="$(curl -fsSL -H 'Accept: application/vnd.github+json' \
-    "${GITHUB_API}/repos/${REPO_SLUG}/releases?per_page=1" 2>/dev/null \
+  tag="$(curl_fetch "${GITHUB_API}/repos/${REPO_SLUG}/releases?per_page=1" \
+    -H 'Accept: application/vnd.github+json' 2>/dev/null \
     | extract_tag_first)" || tag=""
   if [ -n "$tag" ]; then
     printf '%s' "$tag"
@@ -191,6 +204,14 @@ if [ -z "$VERSION" ]; then
   exit 1
 fi
 case "$VERSION" in
+  *..*|*/*)
+    die "Invalid version tag: \"${VERSION}\" (must not contain '..' or '/')"
+    ;;
+esac
+if [[ ! "$VERSION" =~ ^v[0-9A-Za-z._+-]+$ ]]; then
+  die "Invalid version tag: \"${VERSION}\" (expected format like v1.0.0)"
+fi
+case "$VERSION" in
   *-*) log "==> Installing dgate ${VERSION} (pre-release)" ;;
   *)   log "==> Installing dgate ${VERSION}" ;;
 esac
@@ -204,17 +225,17 @@ trap 'rm -rf "$DOWNLOAD_DIR"' EXIT
 curl_download() {
   # curl_download <output-file> <url> ; dies with a clear message on failure
   local out="$1" url="$2"
-  if ! curl -fsSL -o "$out" "$url"; then
+  if ! curl_fetch "$url" -o "$out"; then
     die "Failed to download ${url} (check your network, or pin DGATE_VERSION)"
   fi
 }
 
-if ! curl -fsSL -o "${DOWNLOAD_DIR}/${ASSET}" "${RELEASE_BASE_URL}/${VERSION}/${ASSET}" 2>/dev/null; then
+if ! curl_fetch "${RELEASE_BASE_URL}/${VERSION}/${ASSET}" -o "${DOWNLOAD_DIR}/${ASSET}" 2>/dev/null; then
   # Flat layout (used by DGATE_BASE_URL test servers): assets at the root.
   log "==> Trying flat download layout at ${RELEASE_BASE_URL}"
   curl_download "${DOWNLOAD_DIR}/${ASSET}" "${RELEASE_BASE_URL}/${ASSET}"
 fi
-if ! curl -fsSL -o "${DOWNLOAD_DIR}/SHA256SUMS.txt" "${RELEASE_BASE_URL}/${VERSION}/SHA256SUMS.txt" 2>/dev/null; then
+if ! curl_fetch "${RELEASE_BASE_URL}/${VERSION}/SHA256SUMS.txt" -o "${DOWNLOAD_DIR}/SHA256SUMS.txt" 2>/dev/null; then
   curl_download "${DOWNLOAD_DIR}/SHA256SUMS.txt" "${RELEASE_BASE_URL}/SHA256SUMS.txt"
 fi
 
@@ -677,8 +698,15 @@ write_config() {
 
 write_probe_config() {
   # write_probe_config <api-key> -> writes a disposable probe config into
-  # $DOWNLOAD_DIR (never touches the user's real rules file).
-  printf 'api_key = "%s"\n' "$(toml_escape "$1")" >"${DOWNLOAD_DIR}/probe.toml"
+  # $DOWNLOAD_DIR with 0600 permissions before writing the key (never touches
+  # the user's real rules file).
+  local probe_file="${DOWNLOAD_DIR}/probe.toml"
+  (
+    umask 077
+    : >"$probe_file"
+    chmod 600 "$probe_file"
+    printf 'api_key = "%s"\n' "$(toml_escape "$1")" >"$probe_file"
+  )
 }
 
 run_layer2_probe() {

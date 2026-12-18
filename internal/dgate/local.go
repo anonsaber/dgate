@@ -383,20 +383,215 @@ func trimSnippet(s string) string {
 	return t
 }
 
-func hasNonASCIILetter(s string) bool {
+// commentLanguagePolicy is the resolved allowlist for the
+// non_english_code_or_comments rule. The zero value is the historical
+// English-only behavior: ASCII letters, isolated Greek math symbols, and up
+// to two words with non-ASCII Latin letters are tolerated; every other
+// letter blocks. comment_languages adds whole scripts (han, hiragana, katakana,
+// hangul, or the cjk shorthand for all four; zh/ja/ko are accepted aliases,
+// with ja/japanese including Han/Kanji alongside Hiragana and Katakana).
+// Punctuation never blocked historically, so both widths are allowed by
+// default; punctuation_widths narrows that when explicitly set (for example
+// ["halfwidth"] blocks fullwidth punctuation such as 。，：；).
+type commentLanguagePolicy struct {
+	han            bool
+	hiragana       bool
+	katakana       bool
+	hangul         bool
+	allowFullwidth bool
+	allowHalfwidth bool
+	punctuationSet bool
+}
+
+func commentPolicyFromSpec(spec userRuleSpec) commentLanguagePolicy {
+	pol := commentLanguagePolicy{allowFullwidth: true, allowHalfwidth: true}
+	for _, raw := range spec.CommentLanguages {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "cjk":
+			pol.han, pol.hiragana, pol.katakana, pol.hangul = true, true, true, true
+		case "han", "zh", "chinese":
+			pol.han = true
+		case "hiragana":
+			pol.hiragana = true
+		case "katakana":
+			pol.katakana = true
+		case "ja", "japanese":
+			pol.han, pol.hiragana, pol.katakana = true, true, true
+		case "hangul", "ko", "korean":
+			pol.hangul = true
+		}
+	}
+	if len(spec.PunctuationWidths) > 0 {
+		allowFull, allowHalf := false, false
+		for _, raw := range spec.PunctuationWidths {
+			switch strings.ToLower(strings.TrimSpace(raw)) {
+			case "fullwidth", "full":
+				allowFull = true
+			case "halfwidth", "half":
+				allowHalf = true
+			case "both":
+				allowFull, allowHalf = true, true
+			}
+		}
+		if allowFull || allowHalf {
+			pol.allowFullwidth = allowFull
+			pol.allowHalfwidth = allowHalf
+			pol.punctuationSet = true
+		}
+	}
+	return pol
+}
+
+func (pol commentLanguagePolicy) hasCustomLanguages() bool {
+	return pol.han || pol.hiragana || pol.katakana || pol.hangul
+}
+
+func (pol commentLanguagePolicy) allowedLanguagesSummary() string {
+	if pol.han && pol.hiragana && pol.katakana && pol.hangul {
+		return "English, CJK"
+	}
+	parts := []string{"English"}
+	if pol.han {
+		parts = append(parts, "Han")
+	}
+	if pol.hiragana {
+		parts = append(parts, "Hiragana")
+	}
+	if pol.katakana {
+		parts = append(parts, "Katakana")
+	}
+	if pol.hangul {
+		parts = append(parts, "Hangul")
+	}
+	return strings.Join(parts, ", ")
+}
+
+func (pol commentLanguagePolicy) findingHint(customHint string, punctBlocked, scriptBlocked bool) string {
+	if h := strings.TrimSpace(customHint); h != "" {
+		return h
+	}
+	if !pol.hasCustomLanguages() && !pol.punctuationSet {
+		return localRuleHints["non_english_code_or_comments"]
+	}
+	if punctBlocked && !scriptBlocked {
+		switch {
+		case pol.allowHalfwidth && !pol.allowFullwidth:
+			return "Use halfwidth (ASCII) punctuation in comments (fullwidth punctuation is disallowed by punctuation_widths)."
+		case pol.allowFullwidth && !pol.allowHalfwidth:
+			return "Use fullwidth punctuation in comments (halfwidth punctuation is disallowed by punctuation_widths)."
+		default:
+			return "Use only allowed punctuation widths in comments."
+		}
+	}
+	allowed := pol.allowedLanguagesSummary()
+	if punctBlocked {
+		return "Keep source code identifiers and comments within the configured comment_languages (" + allowed + ") and punctuation_widths policy."
+	}
+	return "Keep source code identifiers and comments within the configured comment_languages (" + allowed + ")."
+}
+
+// isAllowedScriptLetter reports whether r belongs to a script the policy
+// explicitly allows in comments and identifiers.
+func (pol commentLanguagePolicy) isAllowedScriptLetter(r rune) bool {
+	switch {
+	case pol.han && unicode.Is(unicode.Han, r):
+		return true
+	case pol.hiragana && unicode.Is(unicode.Hiragana, r):
+		return true
+	case pol.katakana && (unicode.Is(unicode.Katakana, r) || (r >= 0xFF66 && r <= 0xFF9F)):
+		return true
+	case (pol.hiragana || pol.katakana) && r == 0x30FC:
+		// Katakana-Hiragana prolonged sound mark (U+30FC) is a modifier letter in
+		// Unicode Script=Common, used in everyday Japanese loanwords.
+		return true
+	case (pol.han || pol.hiragana || pol.katakana) && r == 0x3006:
+		// Ideographic closing mark (U+3006) is a letter in Unicode Script=Common.
+		return true
+	case pol.hangul && unicode.Is(unicode.Hangul, r):
+		return true
+	}
+	return false
+}
+
+// punctuationWidth classifies punctuation runes as "fullwidth" or
+// "halfwidth", returning "" for anything else. CJK punctuation
+// (U+3001..U+303F punctuation/symbols, U+30A0/U+30FB katakana punctuation),
+// fullwidth forms (U+FF01..U+FF60 punctuation/symbols), and general
+// punctuation (quotes, dashes, ellipsis) count as fullwidth; ASCII
+// punctuation and halfwidth ideographic punctuation (U+FF61..U+FF65)
+// count as halfwidth.
+func punctuationWidth(r rune) string {
+	switch {
+	case r >= 0xFF61 && r <= 0xFF65:
+		return "halfwidth"
+	case r >= 0x3001 && r <= 0x303F:
+		if unicode.IsPunct(r) || unicode.IsSymbol(r) {
+			return "fullwidth"
+		}
+	case r == 0x30A0 || r == 0x30FB:
+		return "fullwidth"
+	case r >= 0xFF01 && r <= 0xFF60:
+		if unicode.IsPunct(r) || unicode.IsSymbol(r) {
+			return "fullwidth"
+		}
+	case r >= 0x2010 && r <= 0x205E:
+		if unicode.IsPunct(r) {
+			return "fullwidth"
+		}
+	case r < 0x80 && unicode.IsPunct(r):
+		return "halfwidth"
+	}
+	return ""
+}
+
+func (pol commentLanguagePolicy) hasDisallowedPunctuation(s string) bool {
+	if !pol.punctuationSet {
+		return false
+	}
 	for _, r := range s {
-		if r > 0x7F && unicode.IsLetter(r) {
+		switch punctuationWidth(r) {
+		case "fullwidth":
+			if !pol.allowFullwidth {
+				return true
+			}
+		case "halfwidth":
+			if !pol.allowHalfwidth {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasNonASCIILetter(s string) bool {
+	return commentLanguagePolicy{}.hasDisallowedCodeLetter(s)
+}
+
+// hasDisallowedCodeLetter checks identifier/code text for letters outside
+// ASCII and the policy's allowed scripts.
+func (pol commentLanguagePolicy) hasDisallowedCodeLetter(s string) bool {
+	for _, r := range s {
+		if r > 0x7F && unicode.IsLetter(r) && !pol.isAllowedScriptLetter(r) {
 			return true
 		}
 	}
 	return false
 }
 
-// hasNonEnglishComment checks comment text for non-English scripts while
+func hasNonEnglishComment(s string) bool {
+	return commentLanguagePolicy{}.hasDisallowedComment(s)
+}
+
+// hasDisallowedComment checks comment text against the policy while
 // tolerating isolated Greek math symbols (e.g. alpha, delta) and up to two
 // words containing non-ASCII Latin letters (e.g. accented loanwords/names)
-// on a comment line.
-func hasNonEnglishComment(s string) bool {
+// on a comment line. Letters in explicitly allowed scripts pass, as does
+// punctuation of an allowed width.
+func (pol commentLanguagePolicy) hasDisallowedComment(s string) bool {
+	return pol.hasDisallowedPunctuation(s) || pol.hasDisallowedCommentLetters(s)
+}
+
+func (pol commentLanguagePolicy) hasDisallowedCommentLetters(s string) bool {
 	greekRun := 0
 	nonASCIILatinWords := 0
 	wordHasNonASCIILatin := false
@@ -409,6 +604,10 @@ func hasNonEnglishComment(s string) bool {
 			continue
 		}
 		if r <= 0x7F {
+			greekRun = 0
+			continue
+		}
+		if pol.isAllowedScriptLetter(r) {
 			greekRun = 0
 			continue
 		}
@@ -430,8 +629,8 @@ func hasNonEnglishComment(s string) bool {
 			}
 			continue
 		}
-		// Any non-Latin, non-Greek letter (CJK, Japanese, Korean, Cyrillic,
-		// Arabic, Hebrew, Thai, Devanagari, etc.) blocks immediately.
+		// Any other non-Latin, non-Greek letter (Cyrillic, Arabic, Hebrew,
+		// Thai, Devanagari, or a CJK script not in the allowlist) blocks.
 		return true
 	}
 	return false
@@ -920,6 +1119,7 @@ func runLocalChecks(repoRoot, revRange string, stagedOnly bool, diffText string,
 		ext := strings.ToLower(filepath.Ext(relPath))
 		fileRules := resolveFileLocalRules(relPath, repoRules, projectPaths)
 		checkNonEnglish := isLocalRuleEnabled("non_english_code_or_comments", fileRules)
+		commentPolicy := commentPolicyFromSpec(fileRules["non_english_code_or_comments"])
 		checkInlineTests := isLocalRuleEnabled("inline_unit_tests", fileRules)
 		checkInvariant := isLocalRuleEnabled("invariant_protection", fileRules)
 
@@ -953,14 +1153,18 @@ func runLocalChecks(repoRoot, revRange string, stagedOnly bool, diffText string,
 					} else {
 						code, comment = splitCodeAndComment(ln.text, ext, &hunkState)
 					}
-					if scanEnglish && (hasNonEnglishComment(comment) || hasNonASCIILetter(code)) {
-						findings = append(findings, localFinding{
-							Rule:    "non_english_code_or_comments",
-							File:    relPath,
-							Line:    ln.line,
-							Snippet: trimSnippet(ln.text),
-							Hint:    localRuleHints["non_english_code_or_comments"],
-						})
+					if scanEnglish {
+						punctBlocked := commentPolicy.hasDisallowedPunctuation(comment)
+						scriptBlocked := commentPolicy.hasDisallowedCommentLetters(comment) || commentPolicy.hasDisallowedCodeLetter(code)
+						if punctBlocked || scriptBlocked {
+							findings = append(findings, localFinding{
+								Rule:    "non_english_code_or_comments",
+								File:    relPath,
+								Line:    ln.line,
+								Snippet: trimSnippet(ln.text),
+								Hint:    commentPolicy.findingHint(fileRules["non_english_code_or_comments"].Hint, punctBlocked, scriptBlocked),
+							})
+						}
 					}
 					if scanInline && matchesInlineTestCode(code, ext) {
 						findings = append(findings, localFinding{

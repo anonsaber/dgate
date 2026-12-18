@@ -63,6 +63,14 @@ explain underlying mechanics when I ask.
 # Layer 1 local deterministic rule toggles (all enabled by default):
 #[rules.non_english_code_or_comments]
 #enabled = false
+# Languages allowed in comments and identifiers (default: English only).
+# Add "zh" (Chinese), "ja" (Japanese), "ko" (Korean), or "cjk" for all
+# three. Fine-grained script names also work: "han", "hiragana",
+# "katakana", "hangul".
+#comment_languages = ["en", "zh", "ja", "ko"]
+# Punctuation widths allowed in comments (default: both). Narrowing to
+# ["halfwidth"] blocks fullwidth punctuation such as 。，：；.
+#punctuation_widths = ["fullwidth", "halfwidth"]
 
 #[rules.inline_unit_tests]
 #enabled = false

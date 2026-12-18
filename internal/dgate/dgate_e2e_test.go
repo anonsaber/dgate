@@ -1560,6 +1560,164 @@ func TestNonEnglishCommentTolerance(t *testing.T) {
 	}
 }
 
+func TestCommentLanguagesPolicy(t *testing.T) {
+	cjk := commentPolicyFromSpec(userRuleSpec{CommentLanguages: []string{"cjk"}})
+	for _, ok := range []string{
+		" 中文注释，带全角标点。",
+		" 中文注释, halfwidth punctuation mixed in.",
+		" 日本語のコメントです。",
+		" エラーコードとユーザーデータ",
+		" カタカナとｶﾀｶﾅ半角",
+		" 한국어 주석입니다.",
+		" mixed English and 中文 comment",
+	} {
+		if cjk.hasDisallowedComment(ok) {
+			t.Fatalf("expected CJK-allowed comment to pass: %q", ok)
+		}
+	}
+	if cjk.hasDisallowedCodeLetter("变量 := 1") {
+		t.Fatalf("expected Han identifier to pass when cjk is allowed")
+	}
+	if !cjk.hasDisallowedComment(" русский комментарий") {
+		t.Fatalf("expected Cyrillic to still block under cjk allowlist")
+	}
+
+	hanOnly := commentPolicyFromSpec(userRuleSpec{CommentLanguages: []string{"zh"}})
+	if hanOnly.hasDisallowedComment(" 中文注释") {
+		t.Fatalf("expected zh alias to allow Han")
+	}
+	if !hanOnly.hasDisallowedComment(" ひらがな") {
+		t.Fatalf("expected kana to block when only Han is allowed")
+	}
+
+	ja := commentPolicyFromSpec(userRuleSpec{CommentLanguages: []string{"ja"}})
+	for _, ok := range []string{
+		" ひらがなとカタカナ",
+		" 日本語のエラー処理コードです。",
+		" 人々のデータを更新",
+	} {
+		if ja.hasDisallowedComment(ok) {
+			t.Fatalf("expected ja alias to allow Kanji, kana, and prolonged sound mark: %q", ok)
+		}
+	}
+	if !ja.hasDisallowedComment(" 한국어") {
+		t.Fatalf("expected Hangul to block under ja allowlist")
+	}
+
+	kanaOnly := commentPolicyFromSpec(userRuleSpec{CommentLanguages: []string{"hiragana", "katakana"}})
+	if kanaOnly.hasDisallowedComment(" エラーコード") {
+		t.Fatalf("expected prolonged sound mark to pass when katakana is allowed")
+	}
+	if !kanaOnly.hasDisallowedComment(" 日本語") {
+		t.Fatalf("expected Han to block when only hiragana/katakana are allowed")
+	}
+
+	// Punctuation: both widths pass by default; narrowing to halfwidth
+	// blocks fullwidth punctuation even in an otherwise English comment.
+	if hasNonEnglishComment(" hello。") {
+		t.Fatalf("expected fullwidth punctuation to pass by default")
+	}
+	halfOnly := commentPolicyFromSpec(userRuleSpec{
+		CommentLanguages:  []string{"cjk"},
+		PunctuationWidths: []string{"halfwidth"},
+	})
+	for _, blocked := range []string{" 中文注释。", " ユーザー・データ"} {
+		if !halfOnly.hasDisallowedComment(blocked) {
+			t.Fatalf("expected fullwidth punctuation to block when only halfwidth is allowed: %q", blocked)
+		}
+	}
+	for _, ok := range []string{" 中文注释.", " 人々のコメント", " 二〇二六年的注记"} {
+		if halfOnly.hasDisallowedComment(ok) {
+			t.Fatalf("expected halfwidth/non-punctuation CJK characters to pass: %q", ok)
+		}
+	}
+	fullOnly := commentPolicyFromSpec(userRuleSpec{PunctuationWidths: []string{"fullwidth"}})
+	if !fullOnly.hasDisallowedComment(" hello, world") {
+		t.Fatalf("expected halfwidth punctuation to block when only fullwidth is allowed")
+	}
+	invalidPunct := commentPolicyFromSpec(userRuleSpec{PunctuationWidths: []string{"invalid"}})
+	if invalidPunct.hasDisallowedComment(" hello, world.") {
+		t.Fatalf("expected unrecognized punctuation_widths values not to block ASCII punctuation")
+	}
+}
+
+func TestCommentLanguagesE2E(t *testing.T) {
+	repo := initTempGitRepo(t, false)
+	if err := os.MkdirAll(filepath.Join(repo, ".dgate"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "strict"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	projectTOML := `
+[[paths]]
+match = "strict/**"
+[paths.rules.non_english_code_or_comments]
+comment_languages = []
+punctuation_widths = []
+`
+	if err := os.WriteFile(filepath.Join(repo, ".dgate", "project.toml"), []byte(projectTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustGitCmd(t, repo, "add", ".")
+	mustGitCmd(t, repo, "commit", "-q", "-m", "add project config")
+
+	cfgPath := writeConfig(t, `
+[rules.non_english_code_or_comments]
+comment_languages = ["zh"]
+punctuation_widths = ["halfwidth"]
+`)
+
+	// 1. Chinese comment with halfwidth punctuation passes.
+	srcFile := filepath.Join(repo, "src", "app.go")
+	if err := os.WriteFile(srcFile, []byte("package app\n// 中文注释.\nconst x = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out1, err1 bytes.Buffer
+	if rc := Run([]string{"--repo", repo, "--config", cfgPath, "--json"}, &out1, &err1); rc != 0 {
+		t.Fatalf("expected zh + halfwidth comment to pass, rc=%d out=%s err=%s", rc, out1.String(), err1.String())
+	}
+
+	// 2. Fullwidth punctuation blocks with a punctuation-specific hint (not "English").
+	if err := os.WriteFile(srcFile, []byte("package app\n// 中文注释。\nconst x = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out2, err2 bytes.Buffer
+	if rc := Run([]string{"--repo", repo, "--config", cfgPath, "--json"}, &out2, &err2); rc != 2 {
+		t.Fatalf("expected fullwidth punctuation to block, rc=%d out=%s err=%s", rc, out2.String(), err2.String())
+	}
+	var rep2 gateReport
+	if err := json.Unmarshal(out2.Bytes(), &rep2); err != nil || len(rep2.LocalFindings) != 1 {
+		t.Fatalf("expected 1 local finding, err=%v out=%s", err, out2.String())
+	}
+	if !strings.Contains(rep2.LocalFindings[0].Hint, "punctuation_widths") {
+		t.Fatalf("expected punctuation-specific hint, got %q", rep2.LocalFindings[0].Hint)
+	}
+
+	// 3. Path override resetting comment_languages = [] restores English-only enforcement.
+	if err := os.WriteFile(srcFile, []byte("package app\n// 中文注释.\nconst x = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	strictFile := filepath.Join(repo, "strict", "only_en.go")
+	if err := os.WriteFile(strictFile, []byte("package strict\n// 中文注释.\nconst y = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out3, err3 bytes.Buffer
+	if rc := Run([]string{"--repo", repo, "--config", cfgPath, "--json"}, &out3, &err3); rc != 2 {
+		t.Fatalf("expected strict/** override to block Chinese comment, rc=%d out=%s err=%s", rc, out3.String(), err3.String())
+	}
+	var rep3 gateReport
+	if err := json.Unmarshal(out3.Bytes(), &rep3); err != nil || len(rep3.LocalFindings) != 1 {
+		t.Fatalf("expected 1 local finding in strict/only_en.go, err=%v out=%s", err, out3.String())
+	}
+	if rep3.LocalFindings[0].File != "strict/only_en.go" {
+		t.Fatalf("expected finding on strict/only_en.go, got %+v", rep3.LocalFindings[0])
+	}
+	if rep3.LocalFindings[0].Hint != localRuleHints["non_english_code_or_comments"] {
+		t.Fatalf("expected default English hint after [] reset, got %q", rep3.LocalFindings[0].Hint)
+	}
+}
+
 func TestCollectDiffChunking(t *testing.T) {
 	origChunk := diffPathChunkSize
 	diffPathChunkSize = 2

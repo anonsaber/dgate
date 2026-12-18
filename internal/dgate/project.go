@@ -103,6 +103,16 @@ func mergeRuleSpec(base, override userRuleSpec) userRuleSpec {
 	if override.Hint != "" {
 		out.Hint = override.Hint
 	}
+	if override.CommentLanguages != nil {
+		cp := make([]string, len(override.CommentLanguages))
+		copy(cp, override.CommentLanguages)
+		out.CommentLanguages = cp
+	}
+	if override.PunctuationWidths != nil {
+		cp := make([]string, len(override.PunctuationWidths))
+		copy(cp, override.PunctuationWidths)
+		out.PunctuationWidths = cp
+	}
 	return out
 }
 

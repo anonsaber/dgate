@@ -18,12 +18,14 @@ type noulQuestion struct {
 }
 
 type userRuleSpec struct {
-	Enabled          *bool  `toml:"enabled"`
-	Mode             string `toml:"mode"`
-	Instructions     string `toml:"instructions"`
-	TrueDescription  string `toml:"true_description"`
-	FalseDescription string `toml:"false_description"`
-	Hint             string `toml:"hint"`
+	Enabled           *bool    `toml:"enabled"`
+	Mode              string   `toml:"mode"`
+	CommentLanguages  []string `toml:"comment_languages"`
+	PunctuationWidths []string `toml:"punctuation_widths"`
+	Instructions      string   `toml:"instructions"`
+	TrueDescription   string   `toml:"true_description"`
+	FalseDescription  string   `toml:"false_description"`
+	Hint              string   `toml:"hint"`
 }
 
 var defaultRuleHints = map[string]string{

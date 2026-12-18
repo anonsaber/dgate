@@ -11,7 +11,7 @@
 
 Directly scans added/modified/deleted lines in `git diff` (skipping lockfiles, build directories, and binary files). Violations exit `2` in the background with exact `file:line` locations and source snippets—zero network dependency, never bypassed by `--max-retries`:
 
-1. **English source code & comments (`non_english_code_or_comments`)**: flags non-English identifiers, comments, and Python docstrings in added source lines while automatically exempting Markdown docs, common i18n paths, and localized UI string literals (including multi-line strings).
+1. **English source code & comments (`non_english_code_or_comments`)**: flags non-English identifiers, comments, and Python docstrings in added source lines (with optional `comment_languages` for `zh`/`ja`/`ko`/`cjk` and `punctuation_widths` for fullwidth/halfwidth punctuation) while automatically exempting Markdown docs, common i18n paths, and localized UI string literals (including multi-line strings).
 2. **No inline unit tests (`inline_unit_tests`)**: blocks inline unit test blocks inside production source files (e.g., Rust `#[cfg(test)]` / `mod tests`, Go/Python/JS inline test suites) while exempting dedicated test directories and test files.
 3. **`@invariant` anti-tampering hard lock (`invariant_protection`)**: protects real-world non-standard implementations annotated directly above the code (e.g., `// @invariant(real-world): <reason>`). Modifying or deleting the marker line or its adjacent protected code block immediately hard-blocks in 0 ms so later sessions cannot "clean it up" back into textbook code unless the user explicitly authorizes lifting the constraint via `--dismiss`.
 

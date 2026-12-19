@@ -29,12 +29,28 @@ match = "frontend/copy/**"
 [paths.rules.non_english_code_or_comments]
 enabled = false
 
-# Example 2: Skip non_english_code_or_comments & inline_unit_tests in legacy/
-# Note: `ignore = true` STILL preserves @invariant anti-tampering protection by
-# default unless `[paths.rules.invariant_protection] enabled = false` is set.
+# Example 2: A tree that is not application source code.
+# `ignore = true` switches off the two source-oriented Layer 1 rules:
+#   - non_english_code_or_comments: localized comments/strings are fine
+#   - inline_unit_tests: a test/ or fixture tree is not "tests hidden in source"
+# invariant_protection STAYS ON, because an @invariant lock inside a vendored
+# or generated tree must not be silently rewritten. Disable it explicitly only
+# when the tree truly has no protected implementations:
+#   [paths.rules.invariant_protection]
+#   enabled = false
+# Non-source files (Markdown, JSON, data) are never checked by those rules in
+# the first place, so ignore is a no-op for them.
 [[paths]]
 match = "legacy/**"
 ignore = true
+
+# Lists are replaced, not merged: a comment_languages set here replaces the
+# global list wholesale. Restate every value you still want.
+# Example: allow Korean here while keeping the global "zh"/"ja":
+# [[paths]]
+# match = "src/ko/**"
+# [paths.rules.non_english_code_or_comments]
+# comment_languages = ["zh", "ja", "ko"]
 
 # Example 3: Folder-specific Layer 2 semantic rule (activated ONLY when at
 # least one changed file in the diff matches `db/migrations/**`)

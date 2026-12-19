@@ -37,13 +37,18 @@
 curl -fsSL https://raw.githubusercontent.com/anonsaber/dgate/main/install.sh | bash
 ```
 
-安装脚本会自动下载对应平台的最新版本、校验 SHA-256、把 `dgate` 装进 `PATH`（默认 `~/.local/bin`），再一步步问你要不要接入已检测到的工具（Antigravity、Claude Code、Codex CLI、Git 全局 `pre-push` 钩子）以及是否开启 Layer 2 智能提醒——每一步都可跳过，不会覆盖你的其他设置。如需无人值守安装，可设置 `DGATE_NONINTERACTIVE=y` 及 `DGATE_INSTALL_*` / `DGATE_API_KEY` 环境变量（详见 [`install.sh`](install.sh) 顶部注释）。
+安装脚本会自动下载对应平台的最新版本、校验 SHA-256、把 `dgate` 装进 `PATH`（默认 `~/.local/bin`），再一步步问你要不要接入已检测到的工具（Antigravity、Claude Code、Codex CLI、Git 全局 `pre-push` 钩子）以及是否开启 Layer 2 智能提醒——每一步都可跳过，不会覆盖你的其他设置。如需无人值守安装，可设置 `DGATE_NONINTERACTIVE=y` 及 `DGATE_INSTALL_*` / `DGATE_GEMINI_API_KEY` 环境变量（详见 [`install.sh`](install.sh) 顶部注释）。
 
 **手动安装**（如果你更喜欢自己动手）：
 
 1. **下载 `dgate` 并放到命令目录**：从 GitHub Releases 下载对应平台的二进制文件（支持 macOS arm64/x86_64、Linux arm64/amd64、Windows x86_64），放到 `PATH` 中（例如 `~/.local/bin/dgate`；如需从源码编译，请看 [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)）。
 2. **创建规则文件**：复制 [`examples/config.example.toml`](examples/config.example.toml) 到 `~/.config/dgate/config.toml`（建议执行 `chmod 600 ~/.config/dgate/config.toml`）。
-   - **默认推荐**：填上 Google AI Studio 的 Key（写在文件里的 `api_key`，或设置环境变量 `GEMINI_API_KEY`），开启完整的文档与妥协防忘提醒；
+   - **默认推荐**：填上 Google AI Studio 的 Key，开启完整的文档与妥协防忘提醒。Key 放在单独的密钥文件里，不写进 TOML：
+     ```sh
+     echo 'DGATE_GEMINI_API_KEY=your-key' >> ~/.config/dgate/.env
+     chmod 600 ~/.config/dgate/.env
+     ```
+     shell 或 CI 里导出的 `DGATE_GEMINI_API_KEY` 优先于文件。
    - 如果暂时不想配 Key，也可以留空，本地检查照常生效。
 3. **接进你正在用的工具**（`hooks/` 目录里已准备好现成模板）：
    - **Antigravity**：将 [`hooks/antigravity-hooks.json`](hooks/antigravity-hooks.json) 合并到 `~/.gemini/config/hooks.json`
@@ -72,9 +77,10 @@ dgate --dismiss current --reason "这次改动是我明确要求的"
 ## 精简规则文件示例（`~/.config/dgate/config.toml`）
 
 ```toml
-# 默认推荐：填上 Google AI Studio Key 开启文档与妥协防忘提醒
-# （不填也能正常跑本地检查；建议 chmod 600 保护文件权限）
-api_key = "your-google-ai-studio-key"
+# Layer 2 的 API Key 不写在这里，放在单独的密钥文件里：
+#   ~/.config/dgate/.env  ->  DGATE_GEMINI_API_KEY=your-google-ai-studio-key
+#   chmod 600 ~/.config/dgate/.env
+# 不填也能跑本地检查。本文件里的 `api_key` 会被忽略。
 
 # 私密目录：只跑本地检查，绝不向外发送代码
 local_only_paths = ["~/work/private", "~/clients/**"]

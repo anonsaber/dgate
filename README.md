@@ -37,14 +37,19 @@ A quiet background guardrail for AI coding tools (**Claude Code**, **Antigravity
 curl -fsSL https://raw.githubusercontent.com/anonsaber/dgate/main/install.sh | bash
 ```
 
-The installer downloads the latest release for your platform, verifies its SHA-256 checksum, puts the `dgate` binary on your `PATH` (default `~/.local/bin`), and walks you through connecting your AI tools (Antigravity, Claude Code, Codex CLI, and the global Git `pre-push` hook) plus the optional Layer 2 smart reminders—all questions are optional and it never touches your other settings. For unattended/scripted installs, set `DGATE_NONINTERACTIVE=y` and the `DGATE_INSTALL_*` / `DGATE_API_KEY` environment variables (see the header comments of [`install.sh`](install.sh)).
+The installer downloads the latest release for your platform, verifies its SHA-256 checksum, puts the `dgate` binary on your `PATH` (default `~/.local/bin`), and walks you through connecting your AI tools (Antigravity, Claude Code, Codex CLI, and the global Git `pre-push` hook) plus the optional Layer 2 smart reminders—all questions are optional and it never touches your other settings. For unattended/scripted installs, set `DGATE_NONINTERACTIVE=y` and the `DGATE_INSTALL_*` / `DGATE_GEMINI_API_KEY` environment variables (see the header comments of [`install.sh`](install.sh)).
 
 **Manual install** (if you prefer doing it by hand):
 
 1. **Download `dgate` and put it on your `PATH`**: grab the binary for your OS/architecture from GitHub Releases (macOS arm64/x86_64, Linux arm64/amd64, Windows x86_64) and place it on your `PATH` (e.g. `~/.local/bin/dgate`; to build from source, see [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)).
 2. **Create your rules file**: copy [`examples/config.example.toml`](examples/config.example.toml) to `~/.config/dgate/config.toml` (recommended: `chmod 600 ~/.config/dgate/config.toml`).
-   - **Recommended**: add your Google AI Studio key (`api_key` in the file, or `GEMINI_API_KEY` in your shell) to unlock full doc and workaround reminders.
-   - You can also leave it blank if you only want offline local checks.
+   - **Recommended**: add your Google AI Studio key to unlock full doc and workaround reminders. It goes in a separate secret file, never in the TOML:
+     ```sh
+     echo 'DGATE_GEMINI_API_KEY=your-key' >> ~/.config/dgate/.env
+     chmod 600 ~/.config/dgate/.env
+     ```
+     An exported `DGATE_GEMINI_API_KEY` in your shell or CI overrides the file.
+   - You can also skip it if you only want offline local checks.
 3. **Connect your AI tool** using a ready-made template from `hooks/`:
    - **Antigravity**: merge [`hooks/antigravity-hooks.json`](hooks/antigravity-hooks.json) into `~/.gemini/config/hooks.json`
    - **Claude Code**: merge [`hooks/claude-settings.json`](hooks/claude-settings.json) into `~/.claude/settings.json`
@@ -72,9 +77,10 @@ dgate --dismiss current --reason "intentional change"
 ## Example Rules File (`~/.config/dgate/config.toml`)
 
 ```toml
-# Recommended: Google AI Studio key for doc & workaround reminders
-# (leave empty or omit to run local checks only; keep file private with chmod 600)
-api_key = "your-google-ai-studio-key"
+# The Layer 2 API key is NOT set here. It lives in a separate secret file:
+#   ~/.config/dgate/.env  ->  DGATE_GEMINI_API_KEY=your-google-ai-studio-key
+#   chmod 600 ~/.config/dgate/.env
+# Leave it out to run local checks only. `api_key` in this file is ignored.
 
 # Private folders: local checks only, never upload diffs
 local_only_paths = ["~/work/private", "~/clients/**"]

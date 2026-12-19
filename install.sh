@@ -23,8 +23,10 @@ set -euo pipefail
 #   DGATE_INSTALL_CODEX   Codex CLI hook answer override (y/n)
 #   DGATE_INSTALL_GIT     Global Git pre-push hook answer override (y/n)
 #   DGATE_ENABLE_LAYER2   Enable Layer 2 reminders answer override (y/n)
-#   DGATE_API_KEY         Google AI Studio API key; when set, Layer 2 is
-#                         enabled with this key without prompting for it.
+#   DGATE_GEMINI_API_KEY  Google AI Studio API key; when set, Layer 2 is
+#                         enabled with this key without prompting for it. The
+#                         key is written to ~/.config/dgate/.env (mode 600),
+#                         never to config.toml.
 #   DGATE_SKIP_LAYER2_CHECK  Set to 1/y to skip the post-install live
 #                         Layer 2 API key verification probe.
 
@@ -630,89 +632,144 @@ PREPUSH
 }
 
 # ---------------------------------------------------------------------------
-# config.toml (Layer 2) helpers
+# Layer 2 secret + config.toml helpers
 # ---------------------------------------------------------------------------
 CONFIG_DIR="$HOME/.config/dgate"
 CONFIG_FILE="${CONFIG_DIR}/config.toml"
+ENV_FILE="${CONFIG_DIR}/.env"
+ENV_KEY="DGATE_GEMINI_API_KEY"
 
-toml_escape() {
-  # Minimal TOML basic-string escaping.
+env_escape() {
+  # Escape a value for a double-quoted KEY="value" .env line.
   local s="$1"
   s="${s//\\/\\\\}"
   s="${s//\"/\\\"}"
   printf '%s' "$s"
 }
 
-top_level_api_key_lineno() {
-  # Line number of the active top-level api_key entry, or nothing.
-  [ -f "$1" ] || return 0
-  awk '/^[[:space:]]*\[/ { intable = 1 }
-       !intable && /^[[:space:]]*api_key[[:space:]]*=/ { print NR; exit }' "$1"
+env_file_has_key() {
+  # env_file_has_key <file> -> 0 when the file defines ENV_KEY.
+  [ -f "$1" ] || return 1
+  grep -qE "^[[:space:]]*(export[[:space:]]+)?${ENV_KEY}[[:space:]]*=" "$1" 2>/dev/null
 }
 
-write_config() {
-  # write_config <api-key>  (empty key = Layer 1 only)
-  local key="$1" lineno tmp
+write_env_key() {
+  # write_env_key <api-key> -> writes DGATE_GEMINI_API_KEY into ~/.config/dgate/.env
+  # (mode 600), replacing any existing definition and preserving other lines.
+  # The key never goes into config.toml.
+  local key="$1"
+  mkdir -p "$CONFIG_DIR"
+  chmod 700 "$CONFIG_DIR"
+  (
+    umask 077
+    local tmp
+    tmp="$(mktemp)"
+    if [ -f "$ENV_FILE" ]; then
+      awk -v key="$ENV_KEY" \
+          -v h1="# dgate Layer 2 secret file. Keep this file private (chmod 600)." \
+          -v h2="# An exported ${ENV_KEY} in your shell or CI overrides this value." '
+        $0 == h1 || $0 == h2 { next }
+        $0 ~ "^[[:space:]]*(export[[:space:]]+)?" key "[[:space:]]*=" { next }
+        { print }
+      ' "$ENV_FILE" >"$tmp"
+    fi
+    {
+      printf '# dgate Layer 2 secret file. Keep this file private (chmod 600).\n'
+      printf '# An exported %s in your shell or CI overrides this value.\n' "$ENV_KEY"
+      printf '%s="%s"\n' "$ENV_KEY" "$(env_escape "$key")"
+      [ -s "$tmp" ] && cat "$tmp"
+    } >"${tmp}.new"
+    mv "${tmp}.new" "$ENV_FILE"
+    rm -f "$tmp"
+    chmod 600 "$ENV_FILE"
+  )
+  log "==> Saved API key to ${ENV_FILE}"
+}
+
+ensure_config_file() {
+  # Create a Layer 1 rules file when absent, and make it private. Never
+  # writes an api_key into it.
   mkdir -p "$CONFIG_DIR"
   chmod 700 "$CONFIG_DIR"
   if [ ! -f "$CONFIG_FILE" ]; then
-    {
-      printf '# dgate rules file (~/.config/dgate/config.toml)\n'
-      printf '# All options: https://github.com/%s/blob/main/examples/config.example.toml\n' "$REPO_SLUG"
-      if [ -n "$key" ]; then
-        printf 'api_key = "%s"\n' "$(toml_escape "$key")"
-      else
-        printf '# api_key = ""\n'
-      fi
-    } >"$CONFIG_FILE"
-    chmod 600 "$CONFIG_FILE"
+    (
+      umask 077
+      {
+        printf '# dgate rules file (~/.config/dgate/config.toml)\n'
+        printf '# All options: https://github.com/%s/blob/main/examples/config.example.toml\n' "$REPO_SLUG"
+        printf '# The Layer 2 API key does NOT belong here; put it in %s as\n' "$ENV_FILE"
+        printf '#   %s=<your-google-ai-studio-key>\n' "$ENV_KEY"
+      } >"$CONFIG_FILE"
+    )
     log "==> Created rules file: ${CONFIG_FILE}"
-    return 0
   fi
-  if [ -n "$key" ]; then
-    cp -p "$CONFIG_FILE" "${CONFIG_FILE}.bak"
-    log "==> Backed up rules file to ${CONFIG_FILE}.bak"
-    lineno="$(top_level_api_key_lineno "$CONFIG_FILE")"
-    if [ -n "$lineno" ]; then
-      tmp="$(mktemp)"
-      NEW_LINE="api_key = \"$(toml_escape "$key")\"" \
-        awk -v n="$lineno" 'NR == n { print ENVIRON["NEW_LINE"]; next } { print }' "$CONFIG_FILE" >"$tmp"
-      mv "$tmp" "$CONFIG_FILE"
-    else
-      # Insert at the very top so it stays before any [table] header.
-      tmp="$(mktemp)"
-      printf 'api_key = "%s"\n' "$(toml_escape "$key")" >"$tmp"
-      cat "$CONFIG_FILE" >>"$tmp"
-      mv "$tmp" "$CONFIG_FILE"
-    fi
-    chmod 600 "$CONFIG_FILE"
-    log "==> Updated api_key in rules file: ${CONFIG_FILE}"
-  else
-    chmod 600 "$CONFIG_FILE"
-    if [ -n "$(top_level_api_key_lineno "$CONFIG_FILE")" ]; then
-      log "==> Kept existing rules file: ${CONFIG_FILE} (existing api_key preserved)"
-    else
-      log "==> Kept existing rules file: ${CONFIG_FILE} (Layer 1 local-only)"
-    fi
+  chmod 600 "$CONFIG_FILE"
+}
+
+migrate_config_api_key() {
+  # Older installers wrote api_key into config.toml. Move it to .env so
+  # existing users keep working, then strip it from config.toml.
+  local lineno key
+  [ -f "$CONFIG_FILE" ] || return 0
+  lineno="$(awk '/^[[:space:]]*\[.*\]/ { intable = 1 }
+                !intable && /^[[:space:]]*api_key[[:space:]]*=/ { print NR; exit }' "$CONFIG_FILE")"
+  [ -n "$lineno" ] || return 0
+  key="$(awk -v n="$lineno" '
+    NR == n {
+      sub(/^[^=]*=[[:space:]]*/, "")
+      if (substr($0, 1, 1) == "\"") {
+        sub(/^"/, "")
+        sub(/".*$/, "")
+      } else if (substr($0, 1, 1) == "'"'"'") {
+        sub(/^'"'"'/, "")
+        sub(/'"'"'.*$/, "")
+      } else {
+        sub(/[[:space:]]*#.*$/, "")
+        sub(/[[:space:]]+$/, "")
+      }
+      print
+      exit
+    }
+  ' "$CONFIG_FILE")"
+  cp -p "$CONFIG_FILE" "${CONFIG_FILE}.bak"
+  log "==> Backed up rules file to ${CONFIG_FILE}.bak"
+  if [ -n "$key" ] && ! env_file_has_key "$ENV_FILE"; then
+    write_env_key "$key"
   fi
+  (
+    umask 077
+    local tmp
+    tmp="$(mktemp)"
+    sed "${lineno}d" "$CONFIG_FILE" >"$tmp"
+    mv "$tmp" "$CONFIG_FILE"
+    chmod 600 "$CONFIG_FILE"
+  )
+  log "==> Removed api_key from ${CONFIG_FILE} (secrets live in ${ENV_FILE})"
 }
 
 write_probe_config() {
-  # write_probe_config <api-key> -> writes a disposable probe config into
-  # $DOWNLOAD_DIR with 0600 permissions before writing the key (never touches
-  # the user's real rules file).
-  local probe_file="${DOWNLOAD_DIR}/probe.toml"
+  # write_probe_config <api-key> -> writes a disposable probe config.toml and
+  # sibling .env into $DOWNLOAD_DIR/probe-cfg with 0600 permissions before
+  # writing the key (never touches the user's real rules or secret files).
+  local probe_dir="${DOWNLOAD_DIR}/probe-cfg"
+  local probe_cfg="${probe_dir}/config.toml"
+  local probe_env="${probe_dir}/.env"
   (
     umask 077
-    : >"$probe_file"
-    chmod 600 "$probe_file"
-    printf 'api_key = "%s"\n' "$(toml_escape "$1")" >"$probe_file"
+    mkdir -p "$probe_dir"
+    chmod 700 "$probe_dir"
+    : >"$probe_cfg"
+    chmod 600 "$probe_cfg"
+    printf '%s="%s"\n' "$ENV_KEY" "$(env_escape "$1")" >"$probe_env"
+    chmod 600 "$probe_env"
   )
 }
 
 run_layer2_probe() {
   # run_layer2_probe <config-file> -> runs the installed dgate binary against
   # a disposable probe repo; never touches the user's real dgate state.
+  # Clears DGATE_GEMINI_API_KEY in the child environment so dgate verifies the
+  # key stored in the .env sibling next to <config-file>.
   # Exit codes: 0 (probe passed, API returned a valid decision),
   #             2 (probe ran and triggered a VERIFY decision - still a valid
   #                API response, so the key works),
@@ -737,7 +794,7 @@ run_layer2_probe() {
     printf 'package main\n\nconst port = 8080 // unchanged\n' >src/main.go
   ) || return 1
   set +e
-  XDG_STATE_HOME="$DOWNLOAD_DIR/state" "${INSTALL_DIR}/dgate" \
+  DGATE_GEMINI_API_KEY="" XDG_STATE_HOME="$DOWNLOAD_DIR/state" "${INSTALL_DIR}/dgate" \
     --strict-api --force --timeout 10 --config "$cfg" --repo "$probe_repo" \
     >"$DOWNLOAD_DIR/probe_stdout" 2>"$DOWNLOAD_DIR/probe_stderr"
   rc=$?
@@ -836,19 +893,23 @@ if [ "$GIT_DETECTED" -eq 1 ]; then
   fi
 fi
 
+# Move any api_key an older installer left in config.toml into .env.
+migrate_config_api_key
+
 LAYER2_ANSWERED=0
 LAYER2_PROMPT_ENABLED=0
-if [ -n "${DGATE_API_KEY:-}" ] \
+if [ -n "${DGATE_GEMINI_API_KEY:-}" ] \
    || [ "$(yes_no "${DGATE_ENABLE_LAYER2:-}" "Enable Layer 2 doc & workaround reminders? (needs a free Google AI Studio API key) [y/N] ")" = "y" ]; then
   LAYER2_PROMPT_ENABLED=1
 fi
 
 probe_verified_key() {
   # probe_verified_key <key> -> runs the live probe against a temporary
-  # probe.toml (NOT the real rules file). Returns 0 on success, 1 on failure.
+  # probe-cfg/config.toml + .env (NOT the real rules or secret files).
+  # Returns 0 on success, 1 on failure.
   write_probe_config "$1"
   rc=0
-  run_layer2_probe "${DOWNLOAD_DIR}/probe.toml" || rc=$?
+  run_layer2_probe "${DOWNLOAD_DIR}/probe-cfg/config.toml" || rc=$?
   case "$rc" in
     0|2) return 0 ;;  # 0 = pass, 2 = VERIFY decision (key works)
     3)   return 0 ;;  # probe unavailable (no git); accept unverified
@@ -857,11 +918,12 @@ probe_verified_key() {
 }
 
 if [ "$LAYER2_PROMPT_ENABLED" -eq 1 ]; then
-  if [ -n "${DGATE_API_KEY:-}" ]; then
+  if [ -n "${DGATE_GEMINI_API_KEY:-}" ]; then
     # Non-interactive path: key came from the environment.
-    API_KEY="$DGATE_API_KEY"
+    API_KEY="$DGATE_GEMINI_API_KEY"
     LAYER2_ANSWERED=1
-    write_config "$API_KEY"
+    ensure_config_file
+    write_env_key "$API_KEY"
     if layer2_check_enabled; then
       rc=0
       run_layer2_probe "$CONFIG_FILE" || rc=$?
@@ -906,7 +968,8 @@ if [ "$LAYER2_PROMPT_ENABLED" -eq 1 ]; then
             log "==> Layer 2 live check: OK (API key verified)"
           fi
           LAYER2_ANSWERED=1
-          write_config "$API_KEY"
+          ensure_config_file
+          write_env_key "$API_KEY"
           break
         fi
       done
@@ -916,15 +979,14 @@ if [ "$LAYER2_PROMPT_ENABLED" -eq 1 ]; then
     fi
     if [ "$LAYER2_ANSWERED" -eq 0 ]; then
       # Key never verified: do not write it; fall back to Layer 1 keeping
-      # any existing rules file untouched (or creating a Layer 1-only one).
-      write_config ""
+      # any existing rules file and secret file untouched.
+      ensure_config_file
     fi
   fi
 else
-  # Layer 2 not enabled now: still re-check an existing api_key on re-runs.
-  write_config ""
-  if layer2_check_enabled && [ -f "$CONFIG_FILE" ] \
-     && [ -n "$(top_level_api_key_lineno "$CONFIG_FILE")" ]; then
+  # Layer 2 not enabled now: still re-check an existing key on re-runs.
+  ensure_config_file
+  if layer2_check_enabled && env_file_has_key "$ENV_FILE"; then
     rc=0
     run_layer2_probe "$CONFIG_FILE" || rc=$?
     case "$rc" in
@@ -939,14 +1001,14 @@ else
           attempts=0
           REPLACEMENT_DONE=0
           while [ "$attempts" -lt 3 ] && [ "$REPLACEMENT_DONE" -eq 0 ]; do
-            API_KEY="$(ask_secret "Key check failed. Re-enter API key (or press Enter to keep existing rules file): ")"
+            API_KEY="$(ask_secret "Key check failed. Re-enter API key (or press Enter to keep existing secret file): ")"
             printf '\n' >&2
             if [ -z "$API_KEY" ]; then
               break
             fi
             if probe_verified_key "$API_KEY"; then
               log "==> Layer 2 live check: OK (API key verified)"
-              write_config "$API_KEY"
+              write_env_key "$API_KEY"
               REPLACEMENT_DONE=1
             else
               log ""
@@ -956,7 +1018,7 @@ else
             fi
           done
           if [ "$REPLACEMENT_DONE" -eq 0 ]; then
-            log "==> Kept existing rules file unchanged"
+            log "==> Kept existing secret file unchanged"
           fi
         fi
         ;;

@@ -116,6 +116,45 @@ func mergeRuleSpec(base, override userRuleSpec) userRuleSpec {
 	return out
 }
 
+// listOverrideWarnings reports rules whose list-valued fields (comment_languages,
+// punctuation_widths) are redefined by the project file. Those fields replace
+// the inherited list instead of extending it, so a project that writes
+// comment_languages = ["ko"] does NOT keep a global ["zh", "ja"]. The note
+// names the inherited values so the full replacement is never silent.
+func listOverrideWarnings(globalRules, projectRules map[string]userRuleSpec) []string {
+	if len(projectRules) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(projectRules))
+	for name := range projectRules {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	var out []string
+	for _, name := range names {
+		proj := projectRules[name]
+		base := globalRules[name]
+		var fields []string
+		if len(proj.CommentLanguages) > 0 && len(base.CommentLanguages) > 0 {
+			fields = append(fields, fmt.Sprintf(
+				"comment_languages %v -> %v", base.CommentLanguages, proj.CommentLanguages))
+		}
+		if len(proj.PunctuationWidths) > 0 && len(base.PunctuationWidths) > 0 {
+			fields = append(fields, fmt.Sprintf(
+				"punctuation_widths %v -> %v", base.PunctuationWidths, proj.PunctuationWidths))
+		}
+		if len(fields) == 0 {
+			continue
+		}
+		out = append(out, fmt.Sprintf(
+			".dgate/project.toml replaces the inherited %s list(s) for rule %q; lists are replaced, never merged. Restate every value you still want. (%s)",
+			"comment_languages/punctuation_widths", name, strings.Join(fields, "; ")))
+	}
+	return out
+}
+
+// mergeRuleMaps merges two rule maps field by field (see mergeRuleSpec).
 func mergeRuleMaps(base, override map[string]userRuleSpec) map[string]userRuleSpec {
 	if len(base) == 0 && len(override) == 0 {
 		return nil
@@ -225,9 +264,23 @@ func matchGlobSegments(pathSegs, patSegs []string) bool {
 
 // resolveFileLocalRules computes the effective Layer 1 rules for a single
 // changed file by layering matching [[paths]] entries onto repoRules.
-// Setting ignore = true disables non_english_code_or_comments and
-// inline_unit_tests for matching files while keeping invariant_protection
-// enabled unless explicitly disabled via [paths.rules.invariant_protection].
+//
+// `ignore = true` is a "this tree is not application source code" switch. It
+// disables the two source-oriented Layer 1 rules for matching files:
+//
+//   - non_english_code_or_comments — no longer blocks localized comments or
+//     string literals (docs, content, copy, fixtures, test data).
+//   - inline_unit_tests — no longer looks for test bodies inside production
+//     source files (a test/ tree is not "tests hidden in source").
+//
+// invariant_protection stays ON, because an @invariant lock inside a vendored
+// or generated tree is exactly what must not be silently rewritten. Disable it
+// explicitly via [paths.rules.invariant_protection] enabled = false only when
+// the tree genuinely contains no protected implementations.
+//
+// Non-source files (Markdown, JSON, data) are never subject to either rule in
+// the first place, so `ignore = true` is a no-op for them and is not needed
+// merely to document a docs/ tree.
 func resolveFileLocalRules(relPath string, repoRules map[string]userRuleSpec, projectPaths []projectPathRule) map[string]userRuleSpec {
 	if len(projectPaths) == 0 {
 		return repoRules

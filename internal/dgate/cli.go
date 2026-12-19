@@ -71,6 +71,52 @@ func envOrDefault(key, fallback string) string {
 	return fallback
 }
 
+// printMainHelp prints the flag list plus a short self-contained guide to the
+// two config layers, so users never have to open the docs to know where a
+// setting belongs or where the API key goes.
+func printMainHelp(w io.Writer, fs *flag.FlagSet) {
+	fmt.Fprintf(w, "dgate — blocks AI-generated diffs that violate English-only code, hide tests inline, or tamper with @invariant code.\n\n")
+	fmt.Fprintf(w, "Usage:\n  dgate [flags]            check the current repository\n  dgate context            print the configured userinfo (used by AI tool hooks)\n  dgate hook agy           Antigravity SessionStart/Stop hook\n  dgate log                inspect the local audit log\n  dgate version            print the version\n\n")
+
+	fmt.Fprintf(w, "Flags:\n")
+	fs.SetOutput(w)
+	fs.PrintDefaults()
+
+	fmt.Fprintf(w, `
+Where settings live (highest precedence wins):
+
+  1. CLI flag > environment variable > config file > built-in default.
+
+  2. Global settings: ~/.config/dgate/config.toml   (--config / DGATE_CONFIG_FILE)
+     model, endpoint, threshold, timeout, local_only_paths, log_*, userinfo,
+     lint_reminder, [rules.<name>], [[scopes]] (per-repo overrides).
+
+  3. Layer 2 API key: ~/.config/dgate/.env   (NOT config.toml)
+     Add one line:  DGATE_GEMINI_API_KEY=<your-google-ai-studio-key>
+     then:          chmod 600 ~/.config/dgate/.env
+     An exported DGATE_GEMINI_API_KEY in your shell or CI wins over the file.
+
+  4. Project settings: <repo>/.dgate/project.toml   (optional, opt-out via
+     allow_project_config = false in config.toml).
+     Only lint_reminder, [rules.<name>], and [[paths]] are honored; security
+     keys (api_key, endpoint, model, threshold, ...) are ignored with a warning.
+
+Rule notes you are likely to need:
+
+  comment_languages / punctuation_widths are REPLACED, not merged.
+  If a project file sets them, restate every value you still want.
+  Accepted languages: zh|han|chinese, ja|japanese, ko|hangul|korean,
+  hiragana, katakana, cjk (all four). Punctuation: fullwidth, halfwidth, both.
+
+  [[paths]] ignore = true means "this tree is not application source code":
+  it turns off non_english_code_or_comments and inline_unit_tests for matching
+  files. invariant_protection stays on unless you disable it explicitly.
+  Non-source files are never checked by those rules, so ignore is a no-op there.
+
+Docs: https://github.com/anonsaber/dgate
+`)
+}
+
 func sha256HexPrefix(s string, n int) string {
 	sum := sha256.Sum256([]byte(s))
 	full := hex.EncodeToString(sum[:])
@@ -164,7 +210,7 @@ func runContextWithEvent(args []string, eventName string, stdout, stderr io.Writ
 		return 1
 	}
 
-	cfg, exists, err := loadConfig(expandHomePath(*configFile))
+	cfg, exists, _, err := loadConfig(expandHomePath(*configFile))
 	auditCfg := resolveAuditSettings(cfg)
 	if err != nil {
 		if isUserInfoLimitError(err) {
@@ -221,30 +267,35 @@ func runWithEvent(args []string, eventName string, stdout, stderr io.Writer) int
 	fs := flag.NewFlagSet("dgate", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
-	repoArg := fs.String("repo", ".", "Target git repository path")
-	revRange := fs.String("range", "", "Git diff range (e.g., main..HEAD)")
-	staged := fs.Bool("staged", false, "Inspect staged changes only")
-	dismissHash := fs.String("dismiss", "", "Silently dismiss a diff hash (or 'current') after self-verification or explicit user instruction and exit 0")
-	dismissReason := fs.String("reason", "", "Concise reason recorded alongside --dismiss")
+	repoArg := fs.String("repo", ".", "Git repository to inspect")
+	revRange := fs.String("range", "", "Git diff range to inspect, e.g. main..HEAD (default: working tree vs HEAD)")
+	staged := fs.Bool("staged", false, "Inspect only staged changes (mutually exclusive with --range)")
+	dismissHash := fs.String("dismiss", "", "Mark a diff hash as reviewed so it stops blocking (use 'current' for the latest diff); recorded in .git/.dgate_cache.json")
+	dismissReason := fs.String("reason", "", "Short reason stored with --dismiss, e.g. \"intentional, user asked\"")
 	allowHash := fs.String("allow", "", "Deprecated alias for --dismiss")
-	configFile := fs.String("config", envOrDefault("DGATE_CONFIG_FILE", defaultConfigPath()), "Path to TOML config file (default: ~/.config/dgate/config.toml)")
-	fs.String("model", defaultModel, "Decision model name")
-	fs.String("endpoint", defaultEndpoint, "Decisions API endpoint URL")
-	fs.Float64("threshold", defaultThreshold, "Layer 2 semantic verification threshold in [0, 1]")
-	fs.Int("max-tokens", defaultMaxTokens, "Estimated input token budget")
-	fs.Int("max-retries", defaultMaxRetries, "Max consecutive Layer 2 VERIFY prompts on identical diff before anti-loop pass")
-	fs.Float64("timeout", defaultTimeoutSec, "HTTP timeout in seconds")
-	dryRun := fs.Bool("dry-run", false, "Run local checks, build context, and print summary without calling API")
-	force := fs.Bool("force", false, "Bypass .git/.dgate_cache.json")
-	skip := fs.Bool("skip", false, "Skip check and exit 0")
-	strictAPI := fs.Bool("strict-api", false, "Exit 1 on missing API key or API failure instead of fail-open")
-	jsonOut := fs.Bool("json", false, "Emit structured JSON report to stdout")
-	verbose := fs.Bool("verbose", false, "Print full rule scores even when passing")
-	showVersion := fs.Bool("version", false, "Print dgate version and exit")
-	fs.Bool("lint-reminder", true, "Emit project-specific linter reminder when source code changed")
+	configFile := fs.String("config", envOrDefault("DGATE_CONFIG_FILE", defaultConfigPath()), "Global TOML settings file (env: DGATE_CONFIG_FILE; default: ~/.config/dgate/config.toml). The Layer 2 API key is NOT read from here; it lives in .env next to this file")
+	fs.String("model", defaultModel, "Layer 2 decision model name (env: DGATE_MODEL)")
+	fs.String("endpoint", defaultEndpoint, "Layer 2 decisions API endpoint URL (env: DGATE_ENDPOINT)")
+	fs.Float64("threshold", defaultThreshold, "Layer 2 confidence in [0, 1] needed to block; below it the check passes (env: DGATE_THRESHOLD)")
+	fs.Int("max-tokens", defaultMaxTokens, "Estimated input token budget per request (env: DGATE_MAX_TOKENS)")
+	fs.Int("max-retries", defaultMaxRetries, "How many times the same diff may be re-checked before dgate stops asking (anti-loop) (env: DGATE_MAX_RETRIES)")
+	fs.Float64("timeout", defaultTimeoutSec, "Layer 2 HTTP timeout in seconds (env: DGATE_TIMEOUT)")
+	dryRun := fs.Bool("dry-run", false, "Run Layer 1 checks and print the summary without calling the API or changing state")
+	force := fs.Bool("force", false, "Ignore the cached result in .git/.dgate_cache.json and re-check the diff")
+	skip := fs.Bool("skip", false, "Exit 0 immediately without checking (env: DGATE_SKIP=1)")
+	strictAPI := fs.Bool("strict-api", false, "Exit 1 when the API key is missing or the Layer 2 call fails, instead of failing open (exit 0)")
+	jsonOut := fs.Bool("json", false, "Emit a structured JSON report on stdout instead of human text")
+	verbose := fs.Bool("verbose", false, "Print every rule's score even when the check passes")
+	showVersion := fs.Bool("version", false, "Print the dgate version and exit")
+	fs.Bool("lint-reminder", true, "Print a project-specific linter reminder when source code changed (env: DGATE_LINT_REMINDER)")
+
+	// flag prints the default usage itself on -h; printMainHelp writes the
+	// complete guide, so suppress the automatic copy to avoid printing twice.
+	fs.Usage = func() {}
 
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
+			printMainHelp(stderr, fs)
 			return 0
 		}
 		return 1
@@ -261,7 +312,7 @@ func runWithEvent(args []string, eventName string, stdout, stderr io.Writer) int
 	}
 
 	// Load global config.toml (missing file is fine; errors are fatal).
-	cfg, _, cfgErr := loadConfig(expandHomePath(*configFile))
+	cfg, _, legacyAPIKey, cfgErr := loadConfig(expandHomePath(*configFile))
 	auditCfg := resolveAuditSettings(cfg)
 	if cfgErr != nil {
 		if isUserInfoLimitError(cfgErr) {
@@ -419,7 +470,14 @@ func runWithEvent(args []string, eventName string, stdout, stderr io.Writer) int
 	// Rules & lint_reminder precedence:
 	// default < global config.toml < global [[scopes]] < .dgate/project.toml < env / CLI.
 	lintReminderEnabled := resolveBoolLayered("lint-reminder", "DGATE_LINT_REMINDER", true, cfg.LintReminder, scopeLintReminder, projCfg.LintReminder)
-	repoRules := mergeRuleMaps(mergeRuleMaps(cfg.Rules, scopeRules), projCfg.Rules)
+	inheritedRules := mergeRuleMaps(cfg.Rules, scopeRules)
+	repoRules := mergeRuleMaps(inheritedRules, projCfg.Rules)
+	// comment_languages / punctuation_widths are list values that REPLACE the
+	// inherited list wholesale rather than appending to it. Say so out loud so
+	// a project file that narrows the list does not silently drop the rest.
+	for _, line := range listOverrideWarnings(inheritedRules, projCfg.Rules) {
+		fmt.Fprintf(stderr, "[dgate] note: %s\n", line)
+	}
 
 	userInfoCount := 0
 	if cfg.UserInfo != "" {
@@ -721,12 +779,13 @@ func runWithEvent(args []string, eventName string, stdout, stderr io.Writer) int
 		}
 	}
 
-	// Resolve the API key: GEMINI_API_KEY env var > global config.toml api_key >
-	// empty. An empty key still fails open (exit 0) unless --strict-api.
-	apiKey := strings.TrimSpace(os.Getenv("GEMINI_API_KEY"))
-	if apiKey == "" && cfg.APIKey != nil {
-		apiKey = strings.TrimSpace(*cfg.APIKey)
+	// Resolve the API key: DGATE_GEMINI_API_KEY from the process environment or
+	// ~/.config/dgate/.env. An empty key still fails open (exit 0) unless
+	// --strict-api.
+	if legacyAPIKey {
+		fmt.Fprintf(stderr, "[dgate] warning: %s\n", deprecatedConfigAPIKeyWarning(expandHomePath(*configFile)))
 	}
+	apiKey := resolveAPIKey(resolveEnvFilePath(expandHomePath(*configFile)))
 	if apiKey == "" {
 		st := "fail_open"
 		if *strictAPI {
@@ -738,9 +797,10 @@ func runWithEvent(args []string, eventName string, stdout, stderr io.Writer) int
 			Status:   st,
 			DiffHash: diffHash,
 			Mode:     mode,
-			Error:    "GEMINI_API_KEY is not set",
+			Error:    apiKeyEnvVar + " is not set",
 		})
-		fmt.Fprintln(stderr, "[dgate] skipped: GEMINI_API_KEY is not set (use --strict-api to fail closed).")
+		fmt.Fprintf(stderr, "[dgate] skipped: Layer 2 API key not found. Add %s=<key> to %s (chmod 600) or export it in your shell; see `dgate --help`. Use --strict-api to fail closed.\n",
+			apiKeyEnvVar, resolveEnvFilePath(expandHomePath(*configFile)))
 		if *strictAPI {
 			return 1
 		}

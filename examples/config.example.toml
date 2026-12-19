@@ -13,9 +13,16 @@
 # Decisions API endpoint URL (env: DGATE_ENDPOINT)
 #endpoint = "https://generativelanguage.googleapis.com/v1beta/decisions"
 
-# Google AI Studio API key (env: GEMINI_API_KEY takes precedence over this
-# value). Keep the file private: chmod 600 ~/.config/dgate/config.toml
-#api_key = ""
+# Google AI Studio API key: NOT set here.
+#
+# The key lives in a separate secret file next to this one:
+#   ~/.config/dgate/.env
+#   DGATE_GEMINI_API_KEY=<your-google-ai-studio-key>
+#   chmod 600 ~/.config/dgate/.env
+#
+# An exported DGATE_GEMINI_API_KEY in your shell or CI wins over the file.
+# `api_key = "..."` in this file is IGNORED (and warns on stderr) so secrets
+# never end up in a config file that gets copied around.
 
 # Layer 2 semantic verification threshold in [0, 1] (env: DGATE_THRESHOLD)
 #threshold = 0.75
@@ -64,12 +71,22 @@ explain underlying mechanics when I ask.
 #[rules.non_english_code_or_comments]
 #enabled = false
 # Languages allowed in comments and identifiers (default: English only).
-# Add "zh" (Chinese), "ja" (Japanese), "ko" (Korean), or "cjk" for all
-# three. Fine-grained script names also work: "han", "hiragana",
-# "katakana", "hangul".
-#comment_languages = ["en", "zh", "ja", "ko"]
-# Punctuation widths allowed in comments (default: both). Narrowing to
-# ["halfwidth"] blocks fullwidth punctuation such as 。，：；.
+# Accepted values: "zh" (Han/Chinese), "ja" (Japanese: Han + Hiragana +
+# Katakana), "ko" (Hangul/Korean), "hiragana", "katakana", "hangul",
+# or "cjk" for all four scripts. "en"/"english" is always allowed and is
+# implied; listing it changes nothing.
+#
+# IMPORTANT: these are LIST values and are REPLACED, never merged. If
+# <repo>/.dgate/project.toml also sets comment_languages, its list replaces
+# this one wholesale. To keep "zh" and "ja" while allowing Korean only in one
+# repository, restate every value there:
+#   comment_languages = ["zh", "ja", "ko"]
+# dgate prints a note on stderr whenever a project file replaces an
+# inherited list.
+#comment_languages = ["zh", "ja", "ko"]
+# Punctuation widths allowed in comments (default: both). Values:
+# "fullwidth", "halfwidth", "both". Narrowing to ["halfwidth"] blocks
+# fullwidth punctuation such as 。，：；. Also replaced, not merged.
 #punctuation_widths = ["fullwidth", "halfwidth"]
 
 #[rules.inline_unit_tests]

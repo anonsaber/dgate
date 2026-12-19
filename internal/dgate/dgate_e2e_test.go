@@ -139,12 +139,23 @@ func writeConfig(t *testing.T, content string) string {
 	return path
 }
 
+// writeEnvFile writes a .env secret file next to the given config.toml path,
+// which is where dgate looks for the Layer 2 API key.
+func writeEnvFile(t *testing.T, configPath, content string) string {
+	t.Helper()
+	path := filepath.Join(filepath.Dir(configPath), ".env")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write .env: %v", err)
+	}
+	return path
+}
+
 func TestDgateEndToEnd(t *testing.T) {
 	mock := newMockDecisionsServer()
 	defer mock.server.Close()
 	isolateConfig(t)
 	t.Setenv("DGATE_LOG_FILE", filepath.Join(t.TempDir(), "events.jsonl"))
-	t.Setenv("GEMINI_API_KEY", "test-key-go")
+	t.Setenv("DGATE_GEMINI_API_KEY", "test-key-go")
 
 	t.Run("Layer 1 non_english_code_or_comments and inline_unit_tests with exact file:line", func(t *testing.T) {
 		mock.reset("pass")
@@ -525,7 +536,7 @@ lint_reminder = false
 		}
 
 		// Dry-run requires no API key and enforces token budget.
-		t.Setenv("GEMINI_API_KEY", "")
+		t.Setenv("DGATE_GEMINI_API_KEY", "")
 		_ = os.WriteFile(filepath.Join(repo, "src", "big.py"), []byte(strings.Repeat("x = 1\n", 8000)), 0o644)
 		var outD, errD bytes.Buffer
 		rcD := Run([]string{"--repo", repo, "--dry-run", "--max-tokens", "2000"}, &outD, &errD)
@@ -539,7 +550,7 @@ lint_reminder = false
 		}
 	})
 
-	t.Run("userinfo context injection, 512-char limit, invalid TOML, and api_key precedence", func(t *testing.T) {
+	t.Run("userinfo context injection, 512-char limit, invalid TOML, and Layer 2 key sources", func(t *testing.T) {
 		okProfile := "I am a vibe-coding user without much programming background. " +
 			"Report conclusions in plain language and lead with impact and options."
 
@@ -564,27 +575,47 @@ lint_reminder = false
 			t.Fatalf("expected config error exit 2, got rc=%d err=%q", rcBad, errBad.String())
 		}
 
-		// api_key in config.toml vs GEMINI_API_KEY env var precedence.
+		// Layer 2 key precedence: .env next to config.toml, then the process
+		// environment, and api_key in config.toml is ignored with a warning.
 		mock.reset("pass")
 		repo := initTempGitRepo(t, true)
-		writeConfig(t, "api_key = \"config-key-123\"\n")
-		t.Setenv("GEMINI_API_KEY", "")
+		cfgPath = writeConfig(t, "api_key = \"config-key-123\"\n")
+		writeEnvFile(t, cfgPath, "DGATE_GEMINI_API_KEY=envfile-key-123\n")
+		t.Setenv("DGATE_GEMINI_API_KEY", "")
 		var out1, err1 bytes.Buffer
 		if rc := Run([]string{"--repo", repo, "--endpoint", mock.server.URL, "--json"}, &out1, &err1); rc != 0 {
-			t.Fatalf("expected exit 0 with config api_key, got %d (err=%s)", rc, err1.String())
+			t.Fatalf("expected exit 0 with .env key, got %d (err=%s)", rc, err1.String())
 		}
-		if mock.apiKeys[0] != "config-key-123" {
-			t.Fatalf("expected config api_key, got %q", mock.apiKeys[0])
+		if len(mock.apiKeys) == 0 || mock.apiKeys[0] != "envfile-key-123" {
+			t.Fatalf("expected .env key, got %v", mock.apiKeys)
+		}
+		if !strings.Contains(err1.String(), "api_key") || !strings.Contains(err1.String(), "IGNORED") {
+			t.Fatalf("expected config.toml api_key deprecation warning, got %q", err1.String())
 		}
 
 		mock.reset("pass")
-		t.Setenv("GEMINI_API_KEY", "env-key-456")
+		t.Setenv("DGATE_GEMINI_API_KEY", "process-env-key-456")
 		var out2, err2 bytes.Buffer
 		if rc := Run([]string{"--repo", repo, "--endpoint", mock.server.URL, "--json", "--force"}, &out2, &err2); rc != 0 {
-			t.Fatalf("expected exit 0 with env key, got %d (err=%s)", rc, err2.String())
+			t.Fatalf("expected exit 0 with process env key, got %d (err=%s)", rc, err2.String())
 		}
-		if mock.apiKeys[0] != "env-key-456" {
-			t.Fatalf("expected env api key to win, got %q", mock.apiKeys[0])
+		if mock.apiKeys[0] != "process-env-key-456" {
+			t.Fatalf("expected process env key to win over .env, got %q", mock.apiKeys[0])
+		}
+
+		// No .env and no env var: Layer 2 fails open with actionable guidance.
+		mock.reset("pass")
+		writeConfig(t, "threshold = 0.75\n")
+		t.Setenv("DGATE_GEMINI_API_KEY", "")
+		var out3, err3 bytes.Buffer
+		if rc := Run([]string{"--repo", repo, "--endpoint", mock.server.URL, "--json", "--force"}, &out3, &err3); rc != 0 {
+			t.Fatalf("expected fail-open exit 0 without key, got %d", rc)
+		}
+		if len(mock.apiKeys) != 0 {
+			t.Fatalf("expected no API call without key, got %v", mock.apiKeys)
+		}
+		if !strings.Contains(err3.String(), "DGATE_GEMINI_API_KEY") || !strings.Contains(err3.String(), ".env") {
+			t.Fatalf("expected actionable key guidance, got %q", err3.String())
 		}
 	})
 
@@ -653,7 +684,7 @@ lint_reminder = false
 		_ = os.Remove(filepath.Join(repo, "src", "bad.rs"))
 		_ = os.WriteFile(filepath.Join(repo, "src", "auth.py"), []byte("DEFAULT_TIMEOUT = 9\n\ndef verify_token(token: str) -> bool:\n    return True\n"), 0o644)
 		t.Setenv("DGATE_ENDPOINT", mock.server.URL)
-		t.Setenv("GEMINI_API_KEY", "test-key-go")
+		t.Setenv("DGATE_GEMINI_API_KEY", "test-key-go")
 		mock.reset("verify")
 		outL2, rcL2 := runHook(nil, hookStopInput("NO_TOOL_CALL", repo))
 		if rcL2 != 0 {
@@ -810,7 +841,7 @@ lint_reminder = false
 		logDir := filepath.Join(t.TempDir(), "state")
 		logPath := filepath.Join(logDir, "events.jsonl")
 		t.Setenv("DGATE_LOG_FILE", logPath)
-		t.Setenv("GEMINI_API_KEY", "super-secret-api-key-999")
+		t.Setenv("DGATE_GEMINI_API_KEY", "super-secret-api-key-999")
 
 		// Missing log file returns exit 0 with friendly message.
 		var oEmpty, eEmpty bytes.Buffer
@@ -958,7 +989,7 @@ lint_reminder = false
 
 	t.Run("global [[scopes]]: symlink match, local_only, rule overrides, and multi-scope merge order", func(t *testing.T) {
 		t.Setenv("DGATE_LOG_FILE", filepath.Join(t.TempDir(), "events.jsonl"))
-		t.Setenv("GEMINI_API_KEY", "test-key-go")
+		t.Setenv("DGATE_GEMINI_API_KEY", "test-key-go")
 		mock.reset("verify")
 
 		repo := initTempGitRepo(t, true)
@@ -998,7 +1029,7 @@ enabled = false
 
 	t.Run(".dgate/project.toml + [[paths]]: per-folder Layer 1, @invariant preservation, conditional Layer 2, and supply-chain whitelist", func(t *testing.T) {
 		t.Setenv("DGATE_LOG_FILE", filepath.Join(t.TempDir(), "events.jsonl"))
-		t.Setenv("GEMINI_API_KEY", "real-global-key")
+		t.Setenv("DGATE_GEMINI_API_KEY", "real-global-key")
 		isolateConfig(t)
 		mock.reset("pass")
 

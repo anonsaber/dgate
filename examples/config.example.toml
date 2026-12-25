@@ -30,7 +30,8 @@
 # Estimated input token budget per request (env: DGATE_MAX_TOKENS)
 #max_tokens = 37500
 
-# Max consecutive Layer 2 VERIFY prompts on the same diff before anti-loop pass
+# Extra retries for Layer 2 API failures (5s-10s exponential backoff; 2 => up to 3 total attempts)
+# and max consecutive Layer 2 VERIFY prompts on the same diff before anti-loop pass
 # (env: DGATE_MAX_RETRIES; does not bypass Layer 1 local deterministic locks)
 #max_retries = 2
 

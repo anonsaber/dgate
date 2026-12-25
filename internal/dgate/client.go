@@ -55,7 +55,57 @@ type cacheEntry struct {
 	TS       float64 `json:"ts"`
 }
 
-const maxAPIResponseBytes int64 = 4 << 20 // 4 MiB
+const (
+	maxAPIResponseBytes int64 = 4 << 20 // 4 MiB
+	apiRetryBaseBackoff       = 5 * time.Second
+	apiRetryMaxBackoff        = 10 * time.Second
+)
+
+// retrySleep is package-injectable so tests can verify exact backoff
+// durations without sleeping in real time.
+var retrySleep = time.Sleep
+
+func apiRetryBackoff(retryIndex int) time.Duration {
+	d := apiRetryBaseBackoff
+	for i := 0; i < retryIndex && d < apiRetryMaxBackoff; i++ {
+		d *= 2
+		if d > apiRetryMaxBackoff {
+			d = apiRetryMaxBackoff
+		}
+	}
+	return d
+}
+
+// callDecisionsAPIWithRetry invokes callDecisionsAPI and retries any Layer 2
+// API failure (network/timeout, non-2xx HTTP status, response read/decode
+// error, or PromptFeedback.BlockReason) up to maxRetries extra times
+// (totalAttempts = 1 + maxRetries) with exponential backoff (5s base, capped
+// at 10s). It returns the last response, total attempts made, and any error.
+func callDecisionsAPIWithRetry(
+	endpoint, apiKey string,
+	payload decisionRequest,
+	timeout time.Duration,
+	maxRetries int,
+) (decisionResponse, int, error) {
+	if maxRetries < 0 {
+		maxRetries = 0
+	}
+	totalAttempts := 1 + maxRetries
+	var lastResp decisionResponse
+	var lastErr error
+	for attempt := 0; attempt < totalAttempts; attempt++ {
+		if attempt > 0 {
+			retrySleep(apiRetryBackoff(attempt - 1))
+		}
+		resp, err := callDecisionsAPI(endpoint, apiKey, payload, timeout)
+		if err == nil && (resp.PromptFeedback == nil || resp.PromptFeedback.BlockReason == "") {
+			return resp, attempt + 1, nil
+		}
+		lastResp = resp
+		lastErr = err
+	}
+	return lastResp, totalAttempts, lastErr
+}
 
 var sharedHTTPClient = newSharedHTTPClient()
 

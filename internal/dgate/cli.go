@@ -290,7 +290,7 @@ func runWithEvent(args []string, eventName string, stdout, stderr io.Writer) int
 	fs.String("endpoint", defaultEndpoint, "Layer 2 decisions API endpoint URL (env: DGATE_ENDPOINT)")
 	fs.Float64("threshold", defaultThreshold, "Layer 2 confidence in [0, 1] needed to block; below it the check passes (env: DGATE_THRESHOLD)")
 	fs.Int("max-tokens", defaultMaxTokens, "Estimated input token budget per request (env: DGATE_MAX_TOKENS)")
-	fs.Int("max-retries", defaultMaxRetries, "How many times the same diff may be re-checked before dgate stops asking (anti-loop) (env: DGATE_MAX_RETRIES)")
+	fs.Int("max-retries", defaultMaxRetries, "Extra retries for Layer 2 API failures (5s-10s backoff) and max identical Layer 2 VERIFY prompts before anti-loop pass (env: DGATE_MAX_RETRIES)")
 	fs.Float64("timeout", defaultTimeoutSec, "Layer 2 HTTP timeout in seconds (env: DGATE_TIMEOUT)")
 	dryRun := fs.Bool("dry-run", false, "Run Layer 1 checks and print the summary without calling the API or changing state")
 	force := fs.Bool("force", false, "Ignore the cached result in .git/.dgate_cache.json and re-check the diff")
@@ -822,34 +822,24 @@ func runWithEvent(args []string, eventName string, stdout, stderr io.Writer) int
 	}
 
 	start := time.Now()
-	resp, err := callDecisionsAPI(endpointURL, apiKey, payload, time.Duration(timeoutVal*float64(time.Second)))
+	resp, attempts, err := callDecisionsAPIWithRetry(
+		endpointURL,
+		apiKey,
+		payload,
+		time.Duration(timeoutVal*float64(time.Second)),
+		maxRetriesVal,
+	)
+	elapsedMS := time.Since(start).Milliseconds()
+	attemptLabel := fmt.Sprintf("after %d attempts", attempts)
+	if attempts == 1 {
+		attemptLabel = "after 1 attempt"
+	}
 	if err != nil {
 		st := "fail_open"
 		if *strictAPI {
 			st = "error"
 		}
-		appendAuditEvent(auditCfg, auditEvent{
-			Repo:      repoRoot,
-			Event:     eventName,
-			Status:    st,
-			DiffHash:  diffHash,
-			Mode:      mode,
-			LatencyMS: time.Since(start).Milliseconds(),
-			Error:     sanitizeAuditError(err.Error(), apiKey),
-		})
-		fmt.Fprintf(stderr, "[dgate] api error: %v\n", err)
-		if *strictAPI {
-			return 1
-		}
-		return 0
-	}
-	elapsedMS := time.Since(start).Milliseconds()
-
-	if resp.PromptFeedback != nil && resp.PromptFeedback.BlockReason != "" {
-		st := "fail_open"
-		if *strictAPI {
-			st = "error"
-		}
+		errMsg := fmt.Sprintf("%s: %v", attemptLabel, err)
 		appendAuditEvent(auditCfg, auditEvent{
 			Repo:      repoRoot,
 			Event:     eventName,
@@ -857,9 +847,31 @@ func runWithEvent(args []string, eventName string, stdout, stderr io.Writer) int
 			DiffHash:  diffHash,
 			Mode:      mode,
 			LatencyMS: elapsedMS,
-			Error:     sanitizeAuditError("input blocked by API policy: "+resp.PromptFeedback.BlockReason, apiKey),
+			Error:     sanitizeAuditError(errMsg, apiKey),
 		})
-		fmt.Fprintf(stderr, "[dgate] skipped: input blocked by API policy (%s).\n", resp.PromptFeedback.BlockReason)
+		fmt.Fprintf(stderr, "[dgate] api error (%s)\n", errMsg)
+		if *strictAPI {
+			return 1
+		}
+		return 0
+	}
+
+	if resp.PromptFeedback != nil && resp.PromptFeedback.BlockReason != "" {
+		st := "fail_open"
+		if *strictAPI {
+			st = "error"
+		}
+		errMsg := fmt.Sprintf("input blocked by API policy %s: %s", attemptLabel, resp.PromptFeedback.BlockReason)
+		appendAuditEvent(auditCfg, auditEvent{
+			Repo:      repoRoot,
+			Event:     eventName,
+			Status:    st,
+			DiffHash:  diffHash,
+			Mode:      mode,
+			LatencyMS: elapsedMS,
+			Error:     sanitizeAuditError(errMsg, apiKey),
+		})
+		fmt.Fprintf(stderr, "[dgate] skipped: %s.\n", errMsg)
 		if *strictAPI {
 			return 1
 		}

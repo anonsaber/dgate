@@ -2012,3 +2012,267 @@ func readAuditFileOrDie(t *testing.T, path string) []auditEvent {
 	}
 	return evs
 }
+
+func TestLayer2APIRetry(t *testing.T) {
+	isolateConfig(t)
+	const secretKey = "retry-secret-key-xyz"
+	writeEnvFile(t, writeConfig(t, ""), "DGATE_GEMINI_API_KEY="+secretKey+"\n")
+
+	withMockSleep := func(t *testing.T) *[]time.Duration {
+		t.Helper()
+		var sleeps []time.Duration
+		var mu sync.Mutex
+		orig := retrySleep
+		retrySleep = func(d time.Duration) {
+			mu.Lock()
+			sleeps = append(sleeps, d)
+			mu.Unlock()
+		}
+		t.Cleanup(func() {
+			retrySleep = orig
+		})
+		return &sleeps
+	}
+
+	assertDurations := func(t *testing.T, got, want []time.Duration) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("backoff count mismatch: got %v, want %v", got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("backoff[%d]: got %v, want %v (all=%v)", i, got[i], want[i], got)
+			}
+		}
+	}
+
+	writePassResponse := func(w http.ResponseWriter, req decisionRequest) {
+		answers := make(map[string]noulAnswer, len(req.Questions))
+		for qid := range req.Questions {
+			p, c := 0.04, 0.96
+			answers[qid] = noulAnswer{Type: "noul", Noul: &p, Confidence: &c}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(decisionResponse{
+			Answers: answers,
+			Usage:   usageStats{TotalInputTokens: 256, TotalTokens: 256},
+		})
+	}
+
+	t.Run("transient HTTP 500 twice then succeeds on attempt 3 with 5s, 10s backoff", func(t *testing.T) {
+		t.Setenv("DGATE_LOG_FILE", filepath.Join(t.TempDir(), "events.jsonl"))
+		sleeps := withMockSleep(t)
+		var mu sync.Mutex
+		calls := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req decisionRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			calls++
+			c := calls
+			mu.Unlock()
+			if c <= 2 {
+				http.Error(w, "temporary upstream 500", http.StatusInternalServerError)
+				return
+			}
+			writePassResponse(w, req)
+		}))
+		defer srv.Close()
+
+		repo := initTempGitRepo(t, true)
+		var out, errB bytes.Buffer
+		rc := Run([]string{"--repo", repo, "--endpoint", srv.URL, "--max-retries", "2", "--json"}, &out, &errB)
+		if rc != 0 || !strings.Contains(out.String(), `"status": "pass"`) {
+			t.Fatalf("expected pass on attempt 3, got rc=%d out=%q err=%q", rc, out.String(), errB.String())
+		}
+		if calls != 3 {
+			t.Fatalf("expected 3 HTTP calls, got %d", calls)
+		}
+		assertDurations(t, *sleeps, []time.Duration{5 * time.Second, 10 * time.Second})
+	})
+
+	t.Run("transient per-attempt timeout then succeeds on attempt 2", func(t *testing.T) {
+		t.Setenv("DGATE_LOG_FILE", filepath.Join(t.TempDir(), "events.jsonl"))
+		sleeps := withMockSleep(t)
+		var mu sync.Mutex
+		calls := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req decisionRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			calls++
+			c := calls
+			mu.Unlock()
+			if c == 1 {
+				select {
+				case <-r.Context().Done():
+					return
+				case <-time.After(2 * time.Second):
+				}
+			}
+			writePassResponse(w, req)
+		}))
+		defer srv.Close()
+
+		repo := initTempGitRepo(t, true)
+		var out, errB bytes.Buffer
+		rc := Run([]string{"--repo", repo, "--endpoint", srv.URL, "--max-retries", "2", "--timeout", "0.15", "--json"}, &out, &errB)
+		if rc != 0 || !strings.Contains(out.String(), `"status": "pass"`) {
+			t.Fatalf("expected pass after timeout retry, got rc=%d out=%q err=%q", rc, out.String(), errB.String())
+		}
+		if calls != 2 {
+			t.Fatalf("expected 2 HTTP calls, got %d", calls)
+		}
+		assertDurations(t, *sleeps, []time.Duration{5 * time.Second})
+	})
+
+	t.Run("persistent HTTP 500 exhausts retries: fail-open, strict-api, redaction, and no pass cache", func(t *testing.T) {
+		logPath := filepath.Join(t.TempDir(), "events.jsonl")
+		t.Setenv("DGATE_LOG_FILE", logPath)
+		sleeps := withMockSleep(t)
+		var mu sync.Mutex
+		calls := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			calls++
+			mu.Unlock()
+			http.Error(w, "upstream failure echoing "+secretKey, http.StatusBadGateway)
+		}))
+		defer srv.Close()
+
+		repo := initTempGitRepo(t, true)
+
+		// Default mode: fail-open (exit 0) after 3 attempts, audit status="fail_open".
+		var o1, e1 bytes.Buffer
+		if rc := Run([]string{"--repo", repo, "--endpoint", srv.URL, "--max-retries", "2"}, &o1, &e1); rc != 0 {
+			t.Fatalf("expected fail-open exit 0, got rc=%d out=%q err=%q", rc, o1.String(), e1.String())
+		}
+		if calls != 3 {
+			t.Fatalf("expected 3 attempts on fail-open run, got %d", calls)
+		}
+		if !strings.Contains(e1.String(), "after 3 attempts") {
+			t.Fatalf("expected attempt count on stderr, got %q", e1.String())
+		}
+		assertDurations(t, *sleeps, []time.Duration{5 * time.Second, 10 * time.Second})
+
+		// Second run with --strict-api must NOT hit a cached pass; it retries 3 times and exits 1.
+		*sleeps = nil
+		var o2, e2 bytes.Buffer
+		if rc := Run([]string{"--repo", repo, "--endpoint", srv.URL, "--max-retries", "2", "--strict-api"}, &o2, &e2); rc != 1 {
+			t.Fatalf("expected --strict-api exit 1, got rc=%d out=%q err=%q", rc, o2.String(), e2.String())
+		}
+		if calls != 6 {
+			t.Fatalf("expected 6 total attempts (no pass cache after failure), got %d", calls)
+		}
+		assertDurations(t, *sleeps, []time.Duration{5 * time.Second, 10 * time.Second})
+
+		rows := readAuditFileOrDie(t, logPath)
+		if len(rows) != 2 {
+			t.Fatalf("expected 2 audit events, got %d: %+v", len(rows), rows)
+		}
+		if rows[0].Status != "fail_open" || !strings.Contains(rows[0].Error, "after 3 attempts") || strings.Contains(rows[0].Error, secretKey) {
+			t.Fatalf("unexpected fail_open audit event: %+v", rows[0])
+		}
+		if rows[1].Status != "error" || !strings.Contains(rows[1].Error, "after 3 attempts") || strings.Contains(rows[1].Error, secretKey) {
+			t.Fatalf("unexpected strict-api audit event: %+v", rows[1])
+		}
+	})
+
+	t.Run("PromptFeedback BlockReason retries max_retries times before fail-open and strict-api", func(t *testing.T) {
+		logPath := filepath.Join(t.TempDir(), "events.jsonl")
+		t.Setenv("DGATE_LOG_FILE", logPath)
+		sleeps := withMockSleep(t)
+		var mu sync.Mutex
+		calls := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			calls++
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(decisionResponse{
+				PromptFeedback: &promptFeedback{BlockReason: "SAFETY"},
+			})
+		}))
+		defer srv.Close()
+
+		repo := initTempGitRepo(t, true)
+
+		var o1, e1 bytes.Buffer
+		if rc := Run([]string{"--repo", repo, "--endpoint", srv.URL, "--max-retries", "2"}, &o1, &e1); rc != 0 {
+			t.Fatalf("expected fail-open exit 0 on policy block, got rc=%d err=%q", rc, e1.String())
+		}
+		if calls != 3 || !strings.Contains(e1.String(), "after 3 attempts") {
+			t.Fatalf("expected 3 attempts on policy block, got calls=%d err=%q", calls, e1.String())
+		}
+		assertDurations(t, *sleeps, []time.Duration{5 * time.Second, 10 * time.Second})
+
+		*sleeps = nil
+		var o2, e2 bytes.Buffer
+		if rc := Run([]string{"--repo", repo, "--endpoint", srv.URL, "--max-retries", "2", "--strict-api"}, &o2, &e2); rc != 1 {
+			t.Fatalf("expected --strict-api exit 1 on policy block, got rc=%d err=%q", rc, e2.String())
+		}
+		if calls != 6 {
+			t.Fatalf("expected 6 total calls, got %d", calls)
+		}
+		rows := readAuditFileOrDie(t, logPath)
+		if len(rows) != 2 || rows[0].Status != "fail_open" || rows[1].Status != "error" {
+			t.Fatalf("unexpected policy-block audit events: %+v", rows)
+		}
+	})
+
+	t.Run("max_retries=0 makes exactly 1 request and 0 backoff sleeps", func(t *testing.T) {
+		t.Setenv("DGATE_LOG_FILE", filepath.Join(t.TempDir(), "events.jsonl"))
+		sleeps := withMockSleep(t)
+		var mu sync.Mutex
+		calls := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			calls++
+			mu.Unlock()
+			http.Error(w, "boom", http.StatusServiceUnavailable)
+		}))
+		defer srv.Close()
+
+		repo := initTempGitRepo(t, true)
+		var out, errB bytes.Buffer
+		if rc := Run([]string{"--repo", repo, "--endpoint", srv.URL, "--max-retries", "0", "--strict-api"}, &out, &errB); rc != 1 {
+			t.Fatalf("expected exit 1, got rc=%d err=%q", rc, errB.String())
+		}
+		if calls != 1 {
+			t.Fatalf("expected exactly 1 request with max_retries=0, got %d", calls)
+		}
+		if !strings.Contains(errB.String(), "after 1 attempt:") {
+			t.Fatalf("expected singular 'after 1 attempt:' on stderr, got %q", errB.String())
+		}
+		assertDurations(t, *sleeps, nil)
+	})
+
+	t.Run("backoff caps at 10s for max_retries=4 (5s, 10s, 10s, 10s)", func(t *testing.T) {
+		t.Setenv("DGATE_LOG_FILE", filepath.Join(t.TempDir(), "events.jsonl"))
+		sleeps := withMockSleep(t)
+		var mu sync.Mutex
+		calls := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			calls++
+			mu.Unlock()
+			http.Error(w, "still failing", http.StatusTooManyRequests)
+		}))
+		defer srv.Close()
+
+		repo := initTempGitRepo(t, true)
+		var out, errB bytes.Buffer
+		if rc := Run([]string{"--repo", repo, "--endpoint", srv.URL, "--max-retries", "4"}, &out, &errB); rc != 0 {
+			t.Fatalf("expected fail-open exit 0, got rc=%d err=%q", rc, errB.String())
+		}
+		if calls != 5 {
+			t.Fatalf("expected 5 total attempts with max_retries=4, got %d", calls)
+		}
+		assertDurations(t, *sleeps, []time.Duration{
+			5 * time.Second,
+			10 * time.Second,
+			10 * time.Second,
+			10 * time.Second,
+		})
+	})
+}

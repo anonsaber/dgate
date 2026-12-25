@@ -175,6 +175,8 @@ type fileConfig struct {
 	Threshold          *float64                `toml:"threshold"`
 	MaxTokens          *int                    `toml:"max_tokens"`
 	MaxRetries         *int                    `toml:"max_retries"`
+	RetryBackoffBase   *float64                `toml:"retry_backoff_base"`
+	RetryBackoffMax    *float64                `toml:"retry_backoff_max"`
 	Timeout            *float64                `toml:"timeout"`
 	LintReminder       *bool                   `toml:"lint_reminder"`
 	LocalOnlyPaths     []string                `toml:"local_only_paths"`

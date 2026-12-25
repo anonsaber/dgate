@@ -2275,4 +2275,128 @@ func TestLayer2APIRetry(t *testing.T) {
 			10 * time.Second,
 		})
 	})
+
+	t.Run("configurable backoff via config.toml, env vars, and CLI precedence", func(t *testing.T) {
+		t.Setenv("DGATE_LOG_FILE", filepath.Join(t.TempDir(), "events.jsonl"))
+		sleeps := withMockSleep(t)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "fail", http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		repo := initTempGitRepo(t, true)
+		cfgPath := writeConfig(t, "retry_backoff_base = 1.5\nretry_backoff_max = 4.0\n")
+		writeEnvFile(t, cfgPath, "DGATE_GEMINI_API_KEY="+secretKey+"\n")
+
+		// 1) config.toml values apply: 1.5s -> 3s -> 4s
+		var o1, e1 bytes.Buffer
+		if rc := Run([]string{"--repo", repo, "--endpoint", srv.URL, "--max-retries", "3"}, &o1, &e1); rc != 0 {
+			t.Fatalf("expected fail-open exit 0, got rc=%d err=%q", rc, e1.String())
+		}
+		assertDurations(t, *sleeps, []time.Duration{
+			1500 * time.Millisecond,
+			3 * time.Second,
+			4 * time.Second,
+		})
+
+		// 2) env vars override config.toml: 2s -> 4s -> 6s
+		*sleeps = nil
+		t.Setenv("DGATE_RETRY_BACKOFF_BASE", "2")
+		t.Setenv("DGATE_RETRY_BACKOFF_MAX", "6")
+		var o2, e2 bytes.Buffer
+		if rc := Run([]string{"--repo", repo, "--endpoint", srv.URL, "--max-retries", "3"}, &o2, &e2); rc != 0 {
+			t.Fatalf("expected fail-open exit 0, got rc=%d err=%q", rc, e2.String())
+		}
+		assertDurations(t, *sleeps, []time.Duration{
+			2 * time.Second,
+			4 * time.Second,
+			6 * time.Second,
+		})
+
+		// 3) CLI flags override env vars: 3s -> 6s -> 7s
+		*sleeps = nil
+		var o3, e3 bytes.Buffer
+		if rc := Run([]string{"--repo", repo, "--endpoint", srv.URL, "--max-retries", "3", "--retry-backoff-base", "3", "--retry-backoff-max", "7"}, &o3, &e3); rc != 0 {
+			t.Fatalf("expected fail-open exit 0, got rc=%d err=%q", rc, e3.String())
+		}
+		assertDurations(t, *sleeps, []time.Duration{
+			3 * time.Second,
+			6 * time.Second,
+			7 * time.Second,
+		})
+	})
+
+	t.Run("retry_backoff_base larger than default max clamps effective max up to base", func(t *testing.T) {
+		t.Setenv("DGATE_LOG_FILE", filepath.Join(t.TempDir(), "events.jsonl"))
+		sleeps := withMockSleep(t)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "fail", http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		repo := initTempGitRepo(t, true)
+		cfgPath := writeConfig(t, "retry_backoff_base = 12\n")
+		writeEnvFile(t, cfgPath, "DGATE_GEMINI_API_KEY="+secretKey+"\n")
+
+		var out, errB bytes.Buffer
+		if rc := Run([]string{"--repo", repo, "--endpoint", srv.URL, "--max-retries", "2"}, &out, &errB); rc != 0 {
+			t.Fatalf("expected fail-open exit 0, got rc=%d err=%q", rc, errB.String())
+		}
+		assertDurations(t, *sleeps, []time.Duration{
+			12 * time.Second,
+			12 * time.Second,
+		})
+	})
+
+	t.Run("retry_backoff_base=0 retries immediately with 0 backoff sleeps", func(t *testing.T) {
+		t.Setenv("DGATE_LOG_FILE", filepath.Join(t.TempDir(), "events.jsonl"))
+		sleeps := withMockSleep(t)
+		var mu sync.Mutex
+		calls := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			calls++
+			mu.Unlock()
+			http.Error(w, "fail", http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		repo := initTempGitRepo(t, true)
+		cfgPath := writeConfig(t, "retry_backoff_base = 0\n")
+		writeEnvFile(t, cfgPath, "DGATE_GEMINI_API_KEY="+secretKey+"\n")
+
+		var out, errB bytes.Buffer
+		if rc := Run([]string{"--repo", repo, "--endpoint", srv.URL, "--max-retries", "2"}, &out, &errB); rc != 0 {
+			t.Fatalf("expected fail-open exit 0, got rc=%d err=%q", rc, errB.String())
+		}
+		if calls != 3 {
+			t.Fatalf("expected 3 attempts with base=0, got %d", calls)
+		}
+		assertDurations(t, *sleeps, nil)
+	})
+
+	t.Run("project.toml ignores retry_backoff_base and retry_backoff_max with stderr warning", func(t *testing.T) {
+		t.Setenv("DGATE_LOG_FILE", filepath.Join(t.TempDir(), "events.jsonl"))
+		sleeps := withMockSleep(t)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "fail", http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		repo := initTempGitRepo(t, true)
+		_ = os.MkdirAll(filepath.Join(repo, ".dgate"), 0o755)
+		_ = os.WriteFile(filepath.Join(repo, ".dgate", "project.toml"), []byte("retry_backoff_base = 0\nretry_backoff_max = 1\n"), 0o644)
+
+		cfgPath := writeConfig(t, "")
+		writeEnvFile(t, cfgPath, "DGATE_GEMINI_API_KEY="+secretKey+"\n")
+
+		var out, errB bytes.Buffer
+		if rc := Run([]string{"--repo", repo, "--endpoint", srv.URL, "--max-retries", "2"}, &out, &errB); rc != 0 {
+			t.Fatalf("expected fail-open exit 0, got rc=%d err=%q", rc, errB.String())
+		}
+		if !strings.Contains(errB.String(), "retry_backoff_base") || !strings.Contains(errB.String(), "retry_backoff_max") {
+			t.Fatalf("expected stderr warning for ignored project.toml retry backoff keys, got %q", errB.String())
+		}
+		assertDurations(t, *sleeps, []time.Duration{5 * time.Second, 10 * time.Second})
+	})
 }

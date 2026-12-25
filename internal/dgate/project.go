@@ -42,6 +42,8 @@ var forbiddenProjectKeys = map[string]bool{
 	"timeout":              true,
 	"threshold":            true,
 	"max_retries":          true,
+	"retry_backoff_base":   true,
+	"retry_backoff_max":    true,
 	"allow_project_config": true,
 	"scopes":               true,
 }

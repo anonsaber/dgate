@@ -22,12 +22,14 @@ import (
 var Version = "dev"
 
 const (
-	defaultModel      = "gemini-decision-2"
-	defaultEndpoint   = "https://generativelanguage.googleapis.com/v1beta/decisions"
-	defaultThreshold  = 0.75
-	defaultMaxTokens  = 37500
-	defaultMaxRetries = 2
-	defaultTimeoutSec = 15.0
+	defaultModel               = "gemini-decision-2"
+	defaultEndpoint            = "https://generativelanguage.googleapis.com/v1beta/decisions"
+	defaultThreshold           = 0.75
+	defaultMaxTokens           = 37500
+	defaultMaxRetries          = 2
+	defaultRetryBackoffBaseSec = 5.0
+	defaultRetryBackoffMaxSec  = 10.0
+	defaultTimeoutSec          = 15.0
 )
 
 type ruleFinding struct {
@@ -88,8 +90,9 @@ Where settings live (highest precedence wins):
   1. CLI flag > environment variable > config file > built-in default.
 
   2. Global settings: ~/.config/dgate/config.toml   (--config / DGATE_CONFIG_FILE)
-     model, endpoint, threshold, timeout, local_only_paths, log_*, userinfo,
-     lint_reminder, [rules.<name>], [[scopes]] (per-repo overrides).
+     model, endpoint, threshold, timeout, max_retries, retry_backoff_base,
+     retry_backoff_max, local_only_paths, log_*, userinfo, lint_reminder,
+     [rules.<name>], [[scopes]] (per-repo overrides).
 
   3. Layer 2 API key: ~/.config/dgate/.env   (NOT config.toml)
      Add one line:  DGATE_GEMINI_API_KEY=<your-google-ai-studio-key>
@@ -290,8 +293,10 @@ func runWithEvent(args []string, eventName string, stdout, stderr io.Writer) int
 	fs.String("endpoint", defaultEndpoint, "Layer 2 decisions API endpoint URL (env: DGATE_ENDPOINT)")
 	fs.Float64("threshold", defaultThreshold, "Layer 2 confidence in [0, 1] needed to block; below it the check passes (env: DGATE_THRESHOLD)")
 	fs.Int("max-tokens", defaultMaxTokens, "Estimated input token budget per request (env: DGATE_MAX_TOKENS)")
-	fs.Int("max-retries", defaultMaxRetries, "Extra retries for Layer 2 API failures (5s-10s backoff) and max identical Layer 2 VERIFY prompts before anti-loop pass (env: DGATE_MAX_RETRIES)")
-	fs.Float64("timeout", defaultTimeoutSec, "Layer 2 HTTP timeout in seconds (env: DGATE_TIMEOUT)")
+	fs.Int("max-retries", defaultMaxRetries, "Extra retries for Layer 2 API failures (default 5s-10s backoff) and max identical Layer 2 VERIFY prompts before anti-loop pass (env: DGATE_MAX_RETRIES)")
+	fs.Float64("retry-backoff-base", defaultRetryBackoffBaseSec, "Initial wait in seconds before the first Layer 2 API retry; 0 disables backoff (env: DGATE_RETRY_BACKOFF_BASE)")
+	fs.Float64("retry-backoff-max", defaultRetryBackoffMaxSec, "Maximum wait in seconds between Layer 2 API retries (env: DGATE_RETRY_BACKOFF_MAX)")
+	fs.Float64("timeout", defaultTimeoutSec, "Layer 2 HTTP timeout in seconds per attempt (env: DGATE_TIMEOUT)")
 	dryRun := fs.Bool("dry-run", false, "Run Layer 1 checks and print the summary without calling the API or changing state")
 	force := fs.Bool("force", false, "Ignore the cached result in .git/.dgate_cache.json and re-check the diff")
 	skip := fs.Bool("skip", false, "Exit 0 immediately without checking (env: DGATE_SKIP=1)")
@@ -477,6 +482,14 @@ func runWithEvent(args []string, eventName string, stdout, stderr io.Writer) int
 	thresholdVal := resolveFloatScoped("threshold", "DGATE_THRESHOLD", cfg.Threshold, scopeThreshold, defaultThreshold)
 	maxTokensVal := resolveInt("max-tokens", "DGATE_MAX_TOKENS", cfg.MaxTokens, defaultMaxTokens)
 	maxRetriesVal := resolveInt("max-retries", "DGATE_MAX_RETRIES", cfg.MaxRetries, defaultMaxRetries)
+	retryBackoffBaseVal := resolveFloatScoped("retry-backoff-base", "DGATE_RETRY_BACKOFF_BASE", cfg.RetryBackoffBase, nil, defaultRetryBackoffBaseSec)
+	retryBackoffMaxVal := resolveFloatScoped("retry-backoff-max", "DGATE_RETRY_BACKOFF_MAX", cfg.RetryBackoffMax, nil, defaultRetryBackoffMaxSec)
+	if retryBackoffBaseVal < 0 {
+		retryBackoffBaseVal = 0
+	}
+	if retryBackoffMaxVal < 0 {
+		retryBackoffMaxVal = 0
+	}
 	timeoutVal := resolveFloatScoped("timeout", "DGATE_TIMEOUT", cfg.Timeout, nil, defaultTimeoutSec)
 
 	// Rules & lint_reminder precedence:
@@ -828,6 +841,8 @@ func runWithEvent(args []string, eventName string, stdout, stderr io.Writer) int
 		payload,
 		time.Duration(timeoutVal*float64(time.Second)),
 		maxRetriesVal,
+		time.Duration(retryBackoffBaseVal*float64(time.Second)),
+		time.Duration(retryBackoffMaxVal*float64(time.Second)),
 	)
 	elapsedMS := time.Since(start).Milliseconds()
 	attemptLabel := fmt.Sprintf("after %d attempts", attempts)

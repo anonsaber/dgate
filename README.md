@@ -21,7 +21,7 @@ A quiet background guardrail for AI coding tools (**Claude Code**, **Antigravity
 - **Smart doc & workaround reminders (recommended — uses a free-tier API key; optional if you want local-only)**
   - Checks whether code changes contradict your repo's docs or missed a doc update.
   - Runs quietly in the background: it asks the AI to double-check against your conversation—fixing real misses automatically, or recording a short reason and moving on if you explicitly asked for the change.
-  - Works with no key too: if omitted, `dgate` automatically runs local checks only. Transient Layer 2 API failures are retried automatically (`max_retries`, default `2`, with `5s`–`10s` backoff) before falling back to local checks (or exiting `1` with `--strict-api`).
+  - Works with no key too: if omitted, `dgate` automatically runs local checks only. Transient Layer 2 API failures are retried automatically (`max_retries`, default `2`, with configurable `retry_backoff_base` / `retry_backoff_max`, default `5s`–`10s`) before falling back to local checks (or exiting `1` with `--strict-api`).
 - **Private repos stay 100% local**
   - List sensitive or work directories under `local_only_paths`. Those repos only run local checks and never send code to any external API.
 - **Flexible per-repo & per-folder overrides**

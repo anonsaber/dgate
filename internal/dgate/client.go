@@ -48,10 +48,11 @@ type decisionResponse struct {
 }
 
 type cacheEntry struct {
-	Status string  `json:"status"`
-	Reason string  `json:"reason,omitempty"`
-	Blocks int     `json:"blocks,omitempty"`
-	TS     float64 `json:"ts"`
+	Status   string  `json:"status"`
+	Reason   string  `json:"reason,omitempty"`
+	Evidence string  `json:"evidence,omitempty"`
+	Blocks   int     `json:"blocks,omitempty"`
+	TS       float64 `json:"ts"`
 }
 
 const maxAPIResponseBytes int64 = 4 << 20 // 4 MiB

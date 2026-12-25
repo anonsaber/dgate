@@ -30,7 +30,7 @@ Layer 1 runs first in **0 ms with 0 API calls**, parsing exact unified diff hunk
    - Directly blocks any diff that deletes or modifies a comment line containing `@invariant`.
    - Reads the base-revision file (`git show <baseRev>:<path>`) to compute the protected block span `[startLine, endLine]` immediately following every `@invariant` comment (matching brace blocks for C-like/Go/Rust/JS/TS/etc., indent blocks for Python/YAML, or contiguous statements), catching edits inside protected code even when the `@invariant` line itself sits outside the 3-line diff context.
    - Brand-new `@invariant` annotations added in the current diff pass cleanly.
-   - Block feedback explicitly instructs the main AI never to refactor `@invariant`-protected code for "best practices / code cleanliness"; only if the user explicitly asked to lift or change the constraint may the AI run `dgate --dismiss <diff_hash> --reason "<brief reason>"`.
+   - Block feedback explicitly instructs the main AI never to refactor `@invariant`-protected code for "best practices / code cleanliness"; only if the user explicitly asked to lift or change the constraint may the AI run `dgate --dismiss current --reason "<brief reason>" --evidence user-requested`.
 4. **Privacy Isolation (`local_only_paths`)**:
    - `local_only_paths` in `config.toml` accepts `~`, directory prefixes, `/**` recursive prefixes, and `filepath.Match` globs.
    - Matching repositories run Layer 1 only and **never** send any diff to external APIs (`status: "pass"`, `reason: "local_only"`).
@@ -51,14 +51,16 @@ Layer 2 only runs when a repository does **not** match `local_only_paths` AND at
   - When a Layer 2 rule scores `>= threshold`, `dgate` exits `2` (`status: "verify"`) and sends a restrained `[dgate] VERIFY` message to the main AI:
     - Explicitly states `dgate` cannot see conversation history or the user's original intent.
     - Asks the main AI to self-verify against full context: silently fix genuinely missed docs or add an `@invariant` comment + doc entry for new non-standard workarounds.
-    - If false positive or explicitly requested by the user, instructs the AI **not** to blindly rewrite code—silently run `dgate --dismiss <diff_hash> --reason "<brief reason>"` to pass.
+    - If false positive or explicitly requested by the user, instructs the AI **not** to blindly rewrite code—silently run `dgate --dismiss current --reason "<brief reason>" --evidence <documented|user-requested|false-positive>` to pass.
     - Never surfaces internal `dgate` hashes, scores, or approval menus to the user.
 - **Why `POST /v1beta/decisions` (`gemini-decision-2`)**:
   - Zero output tokens (~350–830 ms end-to-end), parallel isolated `noul` questions in one forward pass, calibrated `[0, 1]` probabilities, and a default `37,500` input token budget (75% of Google AI Studio's free-tier `50,000 TPM`).
 
 ### 2.4 Cache, `--dismiss`, Anti-Loop, and Fail-Open Safeguards
 - **Git-internal cache**: stored at `.git/.dgate_cache.json` so `git status` stays clean.
-- **Silent dismissal (`--dismiss <diff_hash|current> --reason "..."`)**: records `dismissed:<diff_hash>` with the reason so identical diffs pass in 0 ms (`--allow` remains a deprecated alias, and legacy `approved:<diff_hash>` entries are still honored). Covers both Layer 2 `VERIFY` dismissals and user-authorized `@invariant` unlocks.
+- **Silent dismissal (`--dismiss <diff_hash|current> --reason "..." [--evidence <kind>]`)**: records `dismissed:<diff_hash>` with the reason so identical diffs pass in 0 ms (`--allow` remains a deprecated alias, and legacy `approved:<diff_hash>` entries are still honored). Covers both Layer 2 `VERIFY` dismissals and user-authorized `@invariant` unlocks.
+  - **Evidence-gated dismissals**: `--evidence documented` makes dgate verify the claim itself against the diff—it is accepted only when the diff adds an `@invariant` rationale comment or changes a doc file, and rejected (exit `1`, diff stays blocked) otherwise. It is refused outright for a historical hash, since only `current` can be verified. `--evidence user-requested` and `--evidence false-positive` label claims that live in the conversation or a gate error (which dgate never sees) and are recorded as unverified. Omitting `--evidence` keeps the old behavior (unverified self-claim) and prints a stderr note. The chosen evidence is stored on the cache entry and in the audit event.
+  - **One dismissal, one audit event**: the `--dismiss` call itself records the `dismissed` event; a later cache hit records a `pass` event (not another `dismissed`), so the log reflects how many diffs were actually dismissed rather than how many times they were re-checked.
 - **Pass cache**: identical passed Layer 2 diffs return `0` in 0 ms without calling the API.
 - **Layer 2 anti-loop cap**: identical Layer 2 `VERIFY` diffs pass automatically after `--max-retries` (default `2`) to prevent infinite Stop-hook loops (never bypasses Layer 1 deterministic locks).
 - **Fail-open default**: missing API key or transient network errors warn and exit `0` so local workflows are never bricked (use `--strict-api` in CI to fail closed).
@@ -77,9 +79,9 @@ Layer 2 only runs when a repository does **not** match `local_only_paths` AND at
 
 ### 2.6 Non-Intrusive Global Audit Log & `dgate log` (`internal/dgate/audit.go`)
 - **XDG state location (zero repo intrusion)**: appends single-line JSONL events to `$XDG_STATE_HOME/dgate/events.jsonl` (default `~/.local/state/dgate/events.jsonl`), configurable via `log_file` / `DGATE_LOG_FILE`, `log_enabled` / `DGATE_LOG_ENABLED`, and `log_max_bytes` (default `5 MiB`, rotates to `<log_file>.1`). Directories use `0700` and log files use `0600`.
-- **Metadata only, never source code or secrets**: records `ts` (RFC3339 UTC), canonical `repo`, `event` (`check`, `dismiss`, `hook_agy_stop`, `hook_agy_session_start`, `context`), `status`, `diff_hash`, `mode`, `latency_ms`, `input_tokens`, `layer1_hits` (`{rule, file, line}` only—never source snippets), `layer2_triggered` (`{rule, score}`), `dismiss_reason`, and redacted `error` (never includes `api_key`).
+- **Metadata only, never source code or secrets**: records `ts` (RFC3339 UTC), canonical `repo`, `event` (`check`, `dismiss`, `hook_agy_stop`, `hook_agy_session_start`, `context`), `status`, `diff_hash`, `mode`, `latency_ms`, `input_tokens`, `layer1_hits` (`{rule, file, line}` only—never source snippets), `layer2_triggered` (`{rule, score}`), `dismiss_reason`, `evidence` (`documented` / `user-requested` / `false-positive`), and redacted `error` (never includes `api_key`).
 - **Silent fail-safe**: I/O errors are silently ignored, never alter gate exit codes, and never write to `stdout`.
-- **`dgate log`**: queries recent events with `--limit N` (default `20`), `--dismissed`, `--repo <path|.>` (symlink-aware), `--status <status>`, and `--json`.
+- **`dgate log`**: queries recent events with `--limit N` (default `20`), `--dismissed`, `--repo <path|.>` (symlink-aware), `--status <status>`, and `--json`. Dismissal lines render the evidence class so a reader can tell a dgate-verified `documented` dismissal from an unverified self-claim (`evidence=documented(verified)` vs `evidence=<none>(unverified)`); rejected claims show `evidence=documented(rejected)`.
 
 ### 2.7 Antigravity Native Hook (`dgate hook agy`)
 Antigravity's `hooks.json` executes commands in the `hooks.json` directory (passing workspace path via stdin JSON `cwd`/`workspacePaths`) and requires exit `0` with strict protojson on stdout:
@@ -91,7 +93,7 @@ Antigravity's `hooks.json` executes commands in the `hooks.json` directory (pass
 
 ### 3.1 Subcommands & Common Flags
 - `dgate [--repo <path>] [--range <rev..rev>] [--staged] [--config <path>] [--dry-run] [--json] [--verbose] [--force] [--skip] [--strict-api] [--threshold <0..1>] [--max-tokens <n>] [--max-retries <n>] [--timeout <sec>] [--lint-reminder=true|false]`
-- `dgate --dismiss <diff_hash|current> [--reason "<text>"]` (deprecated alias: `--allow`)
+- `dgate --dismiss <diff_hash|current> [--reason "<text>"] [--evidence documented|user-requested|false-positive]` (deprecated alias: `--allow`)
 - `dgate context [--config <path>]` — emits `userinfo` for `SessionStart` hooks (hard limit: 512 non-whitespace chars).
 - `dgate log [--limit <n>] [--dismissed] [--repo <path|.>] [--status <status>] [--json] [--config <path>]` — inspects the global JSONL audit log.
 - `dgate hook agy [--config <path>]` — native Antigravity `hooks.json` adapter.

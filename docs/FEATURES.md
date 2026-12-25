@@ -25,7 +25,7 @@ Acts as a lightweight smoke detector rather than an authoritative code judge. Ru
   1. **Doc/spec drift (`doc_drift_needs_update`, `doc_or_spec_contradiction`)**: enabled automatically when relevant repo docs are found.
   2. **Undocumented real-world workarounds (`undocumented_workaround_or_deviation`)**: reminds the AI to add an inline `@invariant` rationale comment and doc entry so new compromises enter Layer 1 protection.
   3. **Custom semantic rules (`[rules.<name>]`)**: e.g., catching brittle mocks in core paths (`prefer_real_e2e_over_mocks`).
-- **Silent self-verification loop (no human popups)**: emits a restrained `[dgate] VERIFY` reminder to the main AI rather than showing `1/2/3` approval menus to the user—the AI fixes genuine omissions silently, or silently runs `dgate --dismiss <diff_hash> --reason "<brief reason>"` when a change was explicitly requested or is a false positive.
+- **Silent self-verification loop (no human popups)**: emits a restrained `[dgate] VERIFY` reminder to the main AI rather than showing `1/2/3` approval menus to the user—the AI fixes genuine omissions silently, or silently runs `dgate --dismiss current --reason "<brief reason>" --evidence <documented|user-requested|false-positive>` when a change was explicitly requested, is a false positive, or has been documented. With `--evidence documented`, dgate verifies the claim itself against the diff (added `@invariant` comment or changed doc file) and rejects dismissals that assert documentation the diff does not contain.
 - **Graceful offline degradation**: works with an API key by default (recommended), and automatically degrades to Layer 1 local checks when no key is set or the network is unavailable.
 
 ---
@@ -43,7 +43,7 @@ Acts as a lightweight smoke detector rather than an authoritative code judge. Ru
 
 - **External XDG state directory (zero repo clutter)**: appends single-line JSONL records to `$XDG_STATE_HOME/dgate/events.jsonl` (fallback `~/.local/state/dgate/events.jsonl`), with `0700` dir / `0600` file permissions and automatic rotation to `.1` at `log_max_bytes` (default `5 MiB`). I/O errors fail silently without altering exit codes or polluting `stdout`.
 - **Metadata only, never source code or secrets**: `layer1_hits` stores only `{rule, file, line}` (never source snippets), and `error` automatically redacts `api_key`.
-- **On-demand inspection**: `dgate log` supports `--limit`, `--dismissed` (audit AI self-dismissal reasons), `--repo <path|.>` (symlink-aware), `--status`, and `--json`.
+- **On-demand inspection**: `dgate log` supports `--limit`, `--dismissed` (audit AI self-dismissal reasons), `--repo <path|.>` (symlink-aware), `--status`, and `--json`. Each dismissal shows whether dgate verified the claim (`evidence=documented(verified)`) or recorded an unverifiable self-claim (`evidence=<none>(unverified)`), so you can tell checked dismissals from bare assertions.
 
 ---
 

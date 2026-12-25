@@ -1792,3 +1792,223 @@ func TestCollectDiffChunking(t *testing.T) {
 		t.Fatalf("expected noise file go.sum to be excluded from chunked diff")
 	}
 }
+
+// TestDismissEvidence verifies evidence-gated dismissals: --evidence documented
+// is checked against the actual diff (an added @invariant comment or a changed
+// doc file), rejected when the diff carries neither, and unverifiable historical
+// hashes are refused rather than silently accepted. It also covers fail-closed
+// validation of unknown --evidence values, --json error responses, dgate log
+// formatting (including error events), and the log de-dup fix (a cached
+// dismissal is a pass event, not a fresh dismissed event).
+func TestDismissEvidence(t *testing.T) {
+	isolateConfig(t)
+	t.Setenv("DGATE_LOG_FILE", filepath.Join(t.TempDir(), "events.jsonl"))
+	writeEnvFile(t, writeConfig(t, ""), "DGATE_GEMINI_API_KEY=test\n")
+
+	t.Run("documented accepted when diff adds an @invariant comment", func(t *testing.T) {
+		logPath := filepath.Join(t.TempDir(), "events.jsonl")
+		t.Setenv("DGATE_LOG_FILE", logPath)
+		repo := initTempGitRepo(t, false)
+		prog := filepath.Join(repo, "src", "auth.py")
+		_ = os.WriteFile(prog, []byte(
+			"DEFAULT_TIMEOUT = 5\n\n"+
+				"# @invariant(real-world): Legacy proxy drops keep-alive; keep the short timeout.\n"+
+				"def verify_token(token: str) -> bool:\n    return bool(token)\n",
+		), 0o644)
+		var out, errB bytes.Buffer
+		if rc := Run([]string{"--repo", repo, "--dismiss", "current", "--reason", "documented workaround", "--evidence", "documented"}, &out, &errB); rc != 0 {
+			t.Fatalf("expected documented dismiss to pass, got rc=%d err=%q", rc, errB.String())
+		}
+		var oLog, eLog bytes.Buffer
+		if rc := Run([]string{"log", "--dismissed"}, &oLog, &eLog); rc != 0 || !strings.Contains(oLog.String(), "evidence=documented(verified)") {
+			t.Fatalf("expected verified evidence in dgate log --dismissed, got rc=%d out=%q err=%q", rc, oLog.String(), eLog.String())
+		}
+	})
+
+	t.Run("documented rejected when diff has no invariant and no doc change", func(t *testing.T) {
+		logPath := filepath.Join(t.TempDir(), "events.jsonl")
+		t.Setenv("DGATE_LOG_FILE", logPath)
+		repo := initTempGitRepo(t, false)
+		prog := filepath.Join(repo, "src", "auth.py")
+		// Include a Layer 1 violation (non-English comment) so the diff genuinely
+		// blocks with exit 2 unless dismissed.
+		_ = os.WriteFile(prog, []byte("DEFAULT_TIMEOUT = 5\n# \u4e2d\u6587\u6ce8\u91ca\n\ndef verify_token(token: str) -> bool:\n    return True\n"), 0o644)
+		var out, errB bytes.Buffer
+		if rc := Run([]string{"--repo", repo, "--dismiss", "current", "--reason", "no evidence", "--evidence", "documented"}, &out, &errB); rc != 1 {
+			t.Fatalf("expected documented dismiss to be REJECTED (rc=1), got rc=%d out=%q err=%q", rc, out.String(), errB.String())
+		}
+		if !strings.Contains(errB.String(), "rejected") {
+			t.Fatalf("expected rejection message, got %q", errB.String())
+		}
+		// --json mode on rejected dismiss must emit valid JSON on stdout and exit 1.
+		var oJSON, eJSON bytes.Buffer
+		if rc := Run([]string{"--repo", repo, "--dismiss", "current", "--reason", "no evidence", "--evidence", "documented", "--json"}, &oJSON, &eJSON); rc != 1 {
+			t.Fatalf("expected --json documented dismiss to be rejected (rc=1), got rc=%d out=%q err=%q", rc, oJSON.String(), eJSON.String())
+		}
+		var rej map[string]string
+		if err := json.Unmarshal(oJSON.Bytes(), &rej); err != nil || rej["status"] != "rejected" || rej["evidence"] != "documented" || rej["error"] == "" {
+			t.Fatalf("expected valid rejected JSON payload, got err=%v out=%q", err, oJSON.String())
+		}
+		// The diff must still block afterwards.
+		var o2, e2 bytes.Buffer
+		if rc := Run([]string{"--repo", repo, "--json"}, &o2, &e2); rc != 2 {
+			t.Fatalf("expected diff to still be blocked after rejected dismiss, got rc=%d out=%q err=%q", rc, o2.String(), e2.String())
+		}
+		// dgate log --dismissed should label the rejected claim as documented(rejected).
+		var oLog, eLog bytes.Buffer
+		if rc := Run([]string{"log", "--dismissed"}, &oLog, &eLog); rc != 0 || !strings.Contains(oLog.String(), "evidence=documented(rejected)") {
+			t.Fatalf("expected rejected evidence in dgate log --dismissed, got rc=%d out=%q err=%q", rc, oLog.String(), eLog.String())
+		}
+	})
+
+	t.Run("documented accepted when a doc file changed", func(t *testing.T) {
+		repo := initTempGitRepo(t, true)
+		_ = os.WriteFile(filepath.Join(repo, "docs", "SPEC.md"),
+			[]byte("# Auth Spec\n\nDEFAULT_TIMEOUT is now 5s per user request.\n"), 0o644)
+		var out, errB bytes.Buffer
+		if rc := Run([]string{"--repo", repo, "--dismiss", "current", "--reason", "docs updated", "--evidence", "documented"}, &out, &errB); rc != 0 {
+			t.Fatalf("expected documented dismiss with doc change to pass, got rc=%d err=%q", rc, errB.String())
+		}
+	})
+
+	t.Run("historical hash dismiss refuses documented claim", func(t *testing.T) {
+		repo := initTempGitRepo(t, true)
+		var out, errB bytes.Buffer
+		if rc := Run([]string{"--repo", repo, "--dismiss", "deadbeefcafe", "--reason", "cannot verify", "--evidence", "documented"}, &out, &errB); rc != 1 {
+			t.Fatalf("expected historical documented dismiss to be refused (rc=1), got rc=%d", rc)
+		}
+		if !strings.Contains(errB.String(), "historical") {
+			t.Fatalf("expected historical-refusal message, got %q", errB.String())
+		}
+		var oJSON, eJSON bytes.Buffer
+		if rc := Run([]string{"--repo", repo, "--dismiss", "deadbeefcafe", "--reason", "cannot verify", "--evidence", "documented", "--json"}, &oJSON, &eJSON); rc != 1 {
+			t.Fatalf("expected --json historical documented dismiss to be refused (rc=1), got rc=%d", rc)
+		}
+		var rej map[string]string
+		if err := json.Unmarshal(oJSON.Bytes(), &rej); err != nil || rej["status"] != "rejected" || rej["evidence"] != "documented" {
+			t.Fatalf("expected valid rejected JSON payload for historical hash, got err=%v out=%q", err, oJSON.String())
+		}
+	})
+
+	t.Run("no evidence is backward-compatible and labeled unverified in log", func(t *testing.T) {
+		logPath := filepath.Join(t.TempDir(), "events.jsonl")
+		t.Setenv("DGATE_LOG_FILE", logPath)
+		repo := initTempGitRepo(t, true)
+		_ = os.WriteFile(filepath.Join(repo, "src", "auth.py"),
+			[]byte("DEFAULT_TIMEOUT = 5\n\ndef verify_token(token: str) -> bool:\n    return bool(token)\n"), 0o644)
+		var out, errB bytes.Buffer
+		if rc := Run([]string{"--repo", repo, "--dismiss", "current", "--reason", "user asked"}, &out, &errB); rc != 0 {
+			t.Fatalf("expected no-evidence dismiss to stay backward-compatible, got rc=%d err=%q", rc, errB.String())
+		}
+		if !strings.Contains(errB.String(), "unverified") {
+			t.Fatalf("expected stderr note about unverified evidence, got %q", errB.String())
+		}
+		// Subsequent check is a cached pass, and the audit trail must NOT
+		// grow another dismissed event for it.
+		var o2, e2 bytes.Buffer
+		if rc := Run([]string{"--repo", repo, "--json"}, &o2, &e2); rc != 0 || !strings.Contains(o2.String(), `"reason": "dismissed"`) {
+			t.Fatalf("expected cached dismissed pass, got rc=%d out=%q err=%q", rc, o2.String(), e2.String())
+		}
+		rows := readAuditFileOrDie(t, logPath)
+		dismissedTotal := 0
+		cachedPass := 0
+		for _, ev := range rows {
+			if ev.Status == "dismissed" {
+				dismissedTotal++
+			}
+			if ev.Event == "check" && ev.Status == "pass" {
+				cachedPass++
+			}
+		}
+		if dismissedTotal != 1 || cachedPass != 1 {
+			t.Fatalf("expected 1 dismissed event and 1 cached pass event, got dismissed=%d pass=%d rows=%+v", dismissedTotal, cachedPass, rows)
+		}
+		var oLog, eLog bytes.Buffer
+		if rc := Run([]string{"log", "--dismissed"}, &oLog, &eLog); rc != 0 || !strings.Contains(oLog.String(), "evidence=<none>(unverified)") {
+			t.Fatalf("expected unverified none evidence in dgate log --dismissed, got rc=%d out=%q err=%q", rc, oLog.String(), eLog.String())
+		}
+	})
+
+	t.Run("user-requested and false-positive are accepted and labeled unverified in log", func(t *testing.T) {
+		logPath := filepath.Join(t.TempDir(), "events.jsonl")
+		t.Setenv("DGATE_LOG_FILE", logPath)
+		repo := initTempGitRepo(t, false)
+		var o1, e1 bytes.Buffer
+		if rc := Run([]string{"--repo", repo, "--dismiss", "current", "--reason", "explicit ask", "--evidence", " User-Requested "}, &o1, &e1); rc != 0 {
+			t.Fatalf("expected user-requested dismiss to pass, got rc=%d err=%q", rc, e1.String())
+		}
+		if strings.Contains(e1.String(), "without --evidence") {
+			t.Fatalf("did not expect omitted-evidence note when --evidence was provided: %q", e1.String())
+		}
+		var o2, e2 bytes.Buffer
+		if rc := Run([]string{"--repo", repo, "--dismiss", "current", "--reason", "gate fp", "--evidence", "FALSE-POSITIVE"}, &o2, &e2); rc != 0 {
+			t.Fatalf("expected false-positive dismiss to pass, got rc=%d err=%q", rc, e2.String())
+		}
+		var oLog, eLog bytes.Buffer
+		if rc := Run([]string{"log", "--dismissed"}, &oLog, &eLog); rc != 0 {
+			t.Fatalf("dgate log --dismissed failed: rc=%d err=%q", rc, eLog.String())
+		}
+		logOut := oLog.String()
+		if !strings.Contains(logOut, "evidence=user-requested(unverified)") || !strings.Contains(logOut, "evidence=false-positive(unverified)") {
+			t.Fatalf("expected both unverified labels in dgate log --dismissed, got %q", logOut)
+		}
+	})
+
+	t.Run("invalid or typo evidence is rejected fail-closed", func(t *testing.T) {
+		repo := initTempGitRepo(t, false)
+		prog := filepath.Join(repo, "src", "auth.py")
+		_ = os.WriteFile(prog, []byte("DEFAULT_TIMEOUT = 5\n# \u4e2d\u6587\u6ce8\u91ca\n\ndef verify_token(token: str) -> bool:\n    return True\n"), 0o644)
+		var out, errB bytes.Buffer
+		if rc := Run([]string{"--repo", repo, "--dismiss", "current", "--reason", "typo", "--evidence", "documneted"}, &out, &errB); rc != 1 {
+			t.Fatalf("expected typo --evidence to be rejected (rc=1), got rc=%d out=%q err=%q", rc, out.String(), errB.String())
+		}
+		if !strings.Contains(errB.String(), "documented") || !strings.Contains(errB.String(), "user-requested") || !strings.Contains(errB.String(), "false-positive") {
+			t.Fatalf("expected valid options in error message, got %q", errB.String())
+		}
+		var oJSON, eJSON bytes.Buffer
+		if rc := Run([]string{"--repo", repo, "--dismiss", "current", "--reason", "typo", "--evidence", "documneted", "--json"}, &oJSON, &eJSON); rc != 1 {
+			t.Fatalf("expected --json typo --evidence to be rejected (rc=1), got rc=%d", rc)
+		}
+		var rej map[string]string
+		if err := json.Unmarshal(oJSON.Bytes(), &rej); err != nil || rej["status"] != "rejected" || rej["error"] == "" {
+			t.Fatalf("expected valid rejected JSON payload for invalid evidence, got err=%v out=%q", err, oJSON.String())
+		}
+		// Diff must still block.
+		var oCheck, eCheck bytes.Buffer
+		if rc := Run([]string{"--repo", repo, "--json"}, &oCheck, &eCheck); rc != 2 {
+			t.Fatalf("expected diff to remain blocked after invalid --evidence, got rc=%d", rc)
+		}
+	})
+
+	t.Run("dismiss error event does not print evidence=<none>(unverified)", func(t *testing.T) {
+		logPath := filepath.Join(t.TempDir(), "events.jsonl")
+		t.Setenv("DGATE_LOG_FILE", logPath)
+		repo := initTempGitRepo(t, false)
+		// Passing an invalid --range triggers a collectDiff error during --dismiss current,
+		// logging Event="dismiss", Status="error".
+		var out, errB bytes.Buffer
+		if rc := Run([]string{"--repo", repo, "--range", "nonexistent-rev..HEAD", "--dismiss", "current", "--reason", "bad range"}, &out, &errB); rc != 1 {
+			t.Fatalf("expected dismiss with invalid range to error (rc=1), got rc=%d out=%q err=%q", rc, out.String(), errB.String())
+		}
+		var oLog, eLog bytes.Buffer
+		if rc := Run([]string{"log"}, &oLog, &eLog); rc != 0 {
+			t.Fatalf("dgate log failed: rc=%d err=%q", rc, eLog.String())
+		}
+		logOut := oLog.String()
+		if !strings.Contains(logOut, "dismiss  error") {
+			t.Fatalf("expected dismiss error event in log, got %q", logOut)
+		}
+		if strings.Contains(logOut, "evidence=") {
+			t.Fatalf("dismiss error event must not render an evidence tag, got %q", logOut)
+		}
+	})
+}
+
+func readAuditFileOrDie(t *testing.T, path string) []auditEvent {
+	t.Helper()
+	evs, ok := readAuditFile(path)
+	if !ok {
+		t.Fatalf("failed to read audit file %s", path)
+	}
+	return evs
+}

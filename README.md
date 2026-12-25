@@ -27,7 +27,7 @@ A quiet background guardrail for AI coding tools (**Claude Code**, **Antigravity
 - **Flexible per-repo & per-folder overrides**
   - Adjust rules for specific repos in your global rules file (no files added to the repo), or opt into a lightweight `.dgate/project.toml` for folder-level exceptions.
 - **Built-in activity log (`dgate log`)**
-  - Stored outside your repos, with no source code saved. Run `dgate log --dismissed` anytime to see when the AI overrode a warning and why.
+  - Stored outside your repos, with no source code saved. Run `dgate log --dismissed` anytime to see when the AI overrode a warning, why, and whether dgate was able to verify the reason (`evidence=documented(verified)`) or only recorded an unverifiable self-claim.
 
 ## Quick Start
 
@@ -70,8 +70,12 @@ dgate --dry-run
 dgate log
 dgate log --dismissed --repo .
 
-# Explicitly allow the current change once
+# Explicitly allow the current change once (recorded as an unverified self-claim)
 dgate --dismiss current --reason "intentional change"
+
+# Better: let dgate verify the claim itself. Accepted only if the diff adds an
+# @invariant rationale comment or changes a doc file; otherwise it is rejected.
+dgate --dismiss current --reason "workaround documented" --evidence documented
 ```
 
 ## Example Rules File (`~/.config/dgate/config.toml`)

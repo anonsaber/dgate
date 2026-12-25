@@ -113,6 +113,17 @@ Rule notes you are likely to need:
   files. invariant_protection stays on unless you disable it explicitly.
   Non-source files are never checked by those rules, so ignore is a no-op there.
 
+Dismissing a blocked diff:
+
+  dgate --dismiss current --reason "<why>" --evidence documented
+    dgate verifies the claim itself: the diff must add an @invariant rationale
+    comment or change a doc file, otherwise the dismissal is rejected.
+  --evidence user-requested  or  false-positive
+    The reason lives in the conversation or in a gate error, which dgate never
+    sees; the dismissal is recorded as an unverified self-claim (visible in
+    'dgate log' as evidence=<...>(unverified)). Omitting --evidence does the
+    same, with a note on stderr. Only 'current' can be verified.
+
 Docs: https://github.com/anonsaber/dgate
 `)
 }
@@ -272,6 +283,7 @@ func runWithEvent(args []string, eventName string, stdout, stderr io.Writer) int
 	staged := fs.Bool("staged", false, "Inspect only staged changes (mutually exclusive with --range)")
 	dismissHash := fs.String("dismiss", "", "Mark a diff hash as reviewed so it stops blocking (use 'current' for the latest diff); recorded in .git/.dgate_cache.json")
 	dismissReason := fs.String("reason", "", "Short reason stored with --dismiss, e.g. \"intentional, user asked\"")
+	dismissEvidence := fs.String("evidence", "", "What the dismissal is based on: 'documented' (dgate verifies an @invariant comment or doc change exists in the diff), 'user-requested' (explicitly asked by the user, unverifiable), or 'false-positive' (gate error). Unverifiable unless 'documented'")
 	allowHash := fs.String("allow", "", "Deprecated alias for --dismiss")
 	configFile := fs.String("config", envOrDefault("DGATE_CONFIG_FILE", defaultConfigPath()), "Global TOML settings file (env: DGATE_CONFIG_FILE; default: ~/.config/dgate/config.toml). The Layer 2 API key is NOT read from here; it lives in .env next to this file")
 	fs.String("model", defaultModel, "Layer 2 decision model name (env: DGATE_MODEL)")
@@ -494,7 +506,7 @@ func runWithEvent(args []string, eventName string, stdout, stderr io.Writer) int
 		usedAllowAlias = true
 	}
 	if dismissTarget != "" {
-		return handleDismiss(repoRoot, *revRange, *staged, dismissTarget, *dismissReason, usedAllowAlias, cachePath, auditCfg, *jsonOut, stdout, stderr)
+		return handleDismiss(repoRoot, *revRange, *staged, dismissTarget, *dismissReason, *dismissEvidence, usedAllowAlias, cachePath, auditCfg, *jsonOut, stdout, stderr)
 	}
 
 	diffText, changedFiles, err := collectDiff(repoRoot, *revRange, *staged)
@@ -543,7 +555,9 @@ func runWithEvent(args []string, eventName string, stdout, stderr io.Writer) int
 	}
 
 	// Dismissed diffs pass immediately in 0ms (covers both Layer 2 VERIFY
-	// dismissals and user-authorized @invariant unlocks).
+	// dismissals and user-authorized @invariant unlocks). A cache hit is a
+	// pass, not a new dismissal: the dismissal itself was logged once at
+	// --dismiss time, and logging it again here inflated the audit trail.
 	if !*force && !*dryRun {
 		if entry, ok := cache["dismissed:"+diffHash]; ok {
 			reason := entry.Reason
@@ -553,9 +567,10 @@ func runWithEvent(args []string, eventName string, stdout, stderr io.Writer) int
 			appendAuditEvent(auditCfg, auditEvent{
 				Repo:          repoRoot,
 				Event:         eventName,
-				Status:        "dismissed",
+				Status:        "pass",
 				DiffHash:      diffHash,
 				DismissReason: reason,
+				Evidence:      entry.Evidence,
 			})
 			if *jsonOut {
 				writeJSON(stdout, gateReport{
@@ -577,11 +592,10 @@ func runWithEvent(args []string, eventName string, stdout, stderr io.Writer) int
 		}
 		if _, ok := cache["approved:"+diffHash]; ok {
 			appendAuditEvent(auditCfg, auditEvent{
-				Repo:          repoRoot,
-				Event:         eventName,
-				Status:        "dismissed",
-				DiffHash:      diffHash,
-				DismissReason: "user_approved",
+				Repo:     repoRoot,
+				Event:    eventName,
+				Status:   "pass",
+				DiffHash: diffHash,
 			})
 			if *jsonOut {
 				writeJSON(stdout, gateReport{
@@ -948,15 +962,33 @@ func runWithEvent(args []string, eventName string, stdout, stderr io.Writer) int
 func handleDismiss(
 	repoRoot, revRange string,
 	staged bool,
-	dismissTarget, dismissReason string,
+	dismissTarget, dismissReason, dismissEvidence string,
 	usedAllowAlias bool,
 	cachePath string,
 	auditCfg auditSettings,
 	jsonOut bool,
 	stdout, stderr io.Writer,
 ) int {
+	evidence, ok := normalizeDismissEvidence(dismissEvidence)
+	if !ok {
+		msg := fmt.Sprintf("[dgate] invalid --evidence %q: expected 'documented', 'user-requested', or 'false-positive' (or omit --evidence).", strings.TrimSpace(dismissEvidence))
+		if jsonOut {
+			writeJSON(stdout, map[string]string{
+				"status":    "rejected",
+				"diff_hash": dismissTarget,
+				"reason":    strings.TrimSpace(dismissReason),
+				"evidence":  strings.TrimSpace(dismissEvidence),
+				"error":     msg,
+			})
+		} else {
+			fmt.Fprintln(stderr, msg)
+		}
+		return 1
+	}
+	var diffText string
 	if dismissTarget == "current" {
-		diffText, _, err := collectDiff(repoRoot, revRange, staged)
+		var err error
+		diffText, _, err = collectDiff(repoRoot, revRange, staged)
 		if err != nil {
 			fmt.Fprintf(stderr, "[dgate] error: %v\n", err)
 			appendAuditEvent(auditCfg, auditEvent{
@@ -973,6 +1005,64 @@ func handleDismiss(
 		}
 		dismissTarget = sha256HexPrefix(diffText, 16)
 	}
+
+	// Evidence-gated dismissal: only an explicit `documented` claim is checked,
+	// and only when dgate can see the diff it refers to. Any other evidence
+	// (or none) is recorded as an unverifiable self-claim so `dgate log` can
+	// tell a checked dismissal apart from a bare assertion.
+	if evidence == dismissEvidenceDocumented {
+		if diffText == "" {
+			// Dismissing a historical hash cannot be verified; refuse rather
+			// than silently recording an unchecked `documented` claim.
+			msg := "[dgate] cannot verify --evidence documented for a historical diff hash; only 'current' is verifiable. " +
+				"Use --evidence user-requested or false-positive, or re-check the diff first."
+			appendAuditEvent(auditCfg, auditEvent{
+				Repo:          repoRoot,
+				Event:         "dismiss",
+				Status:        "rejected",
+				DiffHash:      dismissTarget,
+				DismissReason: strings.TrimSpace(dismissReason),
+				Evidence:      evidence,
+			})
+			if jsonOut {
+				writeJSON(stdout, map[string]string{
+					"status":    "rejected",
+					"diff_hash": dismissTarget,
+					"reason":    strings.TrimSpace(dismissReason),
+					"evidence":  evidence,
+					"error":     msg,
+				})
+			} else {
+				fmt.Fprintln(stderr, msg)
+			}
+			return 1
+		}
+		if !diffHasDocumentedEvidence(diffText) {
+			msg := "[dgate] rejected --evidence documented: no added @invariant comment and no changed doc file in the diff. " +
+				"Add the inline rationale comment or update the docs, then dismiss again; or use --evidence user-requested / false-positive."
+			appendAuditEvent(auditCfg, auditEvent{
+				Repo:          repoRoot,
+				Event:         "dismiss",
+				Status:        "rejected",
+				DiffHash:      dismissTarget,
+				DismissReason: strings.TrimSpace(dismissReason),
+				Evidence:      evidence,
+			})
+			if jsonOut {
+				writeJSON(stdout, map[string]string{
+					"status":    "rejected",
+					"diff_hash": dismissTarget,
+					"reason":    strings.TrimSpace(dismissReason),
+					"evidence":  evidence,
+					"error":     msg,
+				})
+			} else {
+				fmt.Fprintln(stderr, msg)
+			}
+			return 1
+		}
+	}
+
 	reasonText := strings.TrimSpace(dismissReason)
 	if reasonText == "" {
 		if usedAllowAlias {
@@ -983,9 +1073,10 @@ func handleDismiss(
 	}
 	cache := loadCache(cachePath)
 	cache["dismissed:"+dismissTarget] = cacheEntry{
-		Status: "pass",
-		Reason: reasonText,
-		TS:     float64(time.Now().Unix()),
+		Status:   "pass",
+		Reason:   reasonText,
+		Evidence: evidence,
+		TS:       float64(time.Now().Unix()),
 	}
 	saveCache(cachePath, cache)
 	appendAuditEvent(auditCfg, auditEvent{
@@ -994,17 +1085,79 @@ func handleDismiss(
 		Status:        "dismissed",
 		DiffHash:      dismissTarget,
 		DismissReason: reasonText,
+		Evidence:      evidence,
 	})
+	if evidence == "" {
+		fmt.Fprintln(stderr, "[dgate] note: dismissal recorded without --evidence, so this reason is an unverified self-claim. Use --evidence documented when the claim is checkable.")
+	}
 	if jsonOut {
 		writeJSON(stdout, map[string]string{
 			"status":    "dismissed",
 			"diff_hash": dismissTarget,
 			"reason":    reasonText,
+			"evidence":  evidence,
 		})
 	} else {
 		fmt.Fprintf(stdout, "[dgate] dismissed diff %s (%s).\n", dismissTarget, reasonText)
 	}
 	return 0
+}
+
+// Dismiss evidence categories. `documented` is the only one dgate can verify
+// on its own; the others are explicit labels for self-claims that live in the
+// conversation or in a gate error, which dgate never sees.
+const (
+	dismissEvidenceDocumented = "documented"
+	dismissEvidenceUserAsked  = "user-requested"
+	dismissEvidenceFalsePos   = "false-positive"
+)
+
+// normalizeDismissEvidence canonicalizes the --evidence value (trimmed,
+// case-insensitive). Omitted/empty input is accepted as "" (unverified
+// self-claim) for backward compatibility; unknown non-empty values return
+// ok=false so typos fail closed instead of bypassing verification.
+func normalizeDismissEvidence(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return "", true
+	case dismissEvidenceDocumented:
+		return dismissEvidenceDocumented, true
+	case dismissEvidenceUserAsked:
+		return dismissEvidenceUserAsked, true
+	case dismissEvidenceFalsePos:
+		return dismissEvidenceFalsePos, true
+	default:
+		return "", false
+	}
+}
+
+// diffHasDocumentedEvidence reports whether the diff actually contains what a
+// `documented` claim asserts: at least one added @invariant rationale comment
+// in a source file, or at least one doc file changed. It works on the same
+// parsed unified diff the Layer 1 checks use, so the verdict is deterministic
+// and needs no network access.
+func diffHasDocumentedEvidence(diffText string) bool {
+	for _, f := range parseUnifiedDiff(diffText) {
+		relPath := f.displayPath()
+		if relPath == "" || isNoisePath(relPath) {
+			continue
+		}
+		ext := strings.ToLower(filepath.Ext(relPath))
+		if docExtensions[ext] && !f.isDeleted {
+			return true
+		}
+		if docExtensions[ext] || !isSourceCodeFile(relPath) || f.isDeleted {
+			continue
+		}
+		for _, h := range f.hunks {
+			for _, ln := range h.added {
+				if lineHasInvariantComment(ln.text, ext) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func emitLocalBlock(
@@ -1051,7 +1204,7 @@ func emitLocalBlock(
 	if hasInvariant {
 		fmt.Fprintln(stderr, "  INVARIANT LOCK: This is a real-world non-standard implementation protected by @invariant.")
 		fmt.Fprintln(stderr, "  NEVER refactor it for \"best practices\" or \"code cleanliness\".")
-		fmt.Fprintf(stderr, "  Only if the user explicitly asked to lift or change this constraint may you run: dgate --dismiss %s --reason \"<brief reason>\"\n", diffHash)
+		fmt.Fprintln(stderr, "  Only if the user explicitly asked to lift or change this constraint may you run: dgate --dismiss current --reason \"<brief reason>\" --evidence user-requested")
 	} else {
 		fmt.Fprintln(stderr, "  AGENT ACTION: Fix the deterministic issue(s) at the exact file:line locations above silently; do not surface internal gate details to the user.")
 	}
@@ -1106,6 +1259,6 @@ func emitVerifyReport(
 	fmt.Fprintln(stderr, "  AGENT ACTION (silent background self-check):")
 	fmt.Fprintln(stderr, "    - dgate cannot see conversation history or the user's original intent.")
 	fmt.Fprintln(stderr, "    - Verify against your full context: if docs were genuinely missed or a newly introduced non-standard workaround lacks an @invariant rationale comment and doc entry, fix it silently.")
-	fmt.Fprintf(stderr, "    - If this is a false positive or was explicitly requested by the user, do NOT blindly edit code; silently run:\n        dgate --dismiss %s --reason \"<brief reason>\"\n", report.DiffHash)
+	fmt.Fprintln(stderr, "    - If this is a false positive or was explicitly requested by the user, do NOT blindly edit code; silently run:\n        dgate --dismiss current --reason \"<brief reason>\" --evidence <documented|user-requested|false-positive>")
 	fmt.Fprintln(stderr, "    - Do not surface internal dgate hashes, scores, or approval menus to the user.")
 }

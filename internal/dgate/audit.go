@@ -39,6 +39,7 @@ type auditEvent struct {
 	Layer1Hits      []auditLayer1Hit `json:"layer1_hits,omitempty"`
 	Layer2Triggered []auditLayer2Hit `json:"layer2_triggered,omitempty"`
 	DismissReason   string           `json:"dismiss_reason,omitempty"`
+	Evidence        string           `json:"evidence,omitempty"`
 	Error           string           `json:"error,omitempty"`
 }
 
@@ -288,6 +289,28 @@ func formatAuditSummaryLine(ev auditEvent) string {
 	}
 	if ev.DismissReason != "" {
 		parts = append(parts, fmt.Sprintf("reason=%q", ev.DismissReason))
+	}
+	if ev.Status == "dismissed" || ev.Status == "rejected" {
+		// Make it obvious whether dgate checked the claim itself. An empty
+		// evidence field on a dismissal means the reason is an unverified
+		// self-claim, which used to be indistinguishable in this listing. A
+		// rejected dismissal is shown as such, never as "verified".
+		switch {
+		case ev.Status == "rejected":
+			evKind := ev.Evidence
+			if evKind == "" {
+				evKind = "documented"
+			}
+			parts = append(parts, fmt.Sprintf("evidence=%s(rejected)", evKind))
+		case ev.Evidence == "documented":
+			parts = append(parts, "evidence=documented(verified)")
+		case ev.Evidence == "user-requested":
+			parts = append(parts, "evidence=user-requested(unverified)")
+		case ev.Evidence == "false-positive":
+			parts = append(parts, "evidence=false-positive(unverified)")
+		default:
+			parts = append(parts, "evidence=<none>(unverified)")
+		}
 	}
 	if ev.Error != "" {
 		parts = append(parts, fmt.Sprintf("err=%q", ev.Error))

@@ -27,7 +27,7 @@
 - **按仓库、按目录灵活调整**
   - 可以在全局规则里按仓库路径单独放宽规则（不往业务仓库塞任何文件）；也可以在仓库里放一份轻量的 `.dgate/project.toml` 做文件夹级例外。
 - **自带审计账本（`dgate log`）**
-  - 记录存在你的个人状态目录里，不污染业务仓库，也不保存源码内容。随时跑一条 `dgate log --dismissed`，就能抽查 AI 自己放行过哪些提醒、写了什么理由。
+  - 记录存在你的个人状态目录里，不污染业务仓库，也不保存源码内容。随时跑一条 `dgate log --dismissed`，就能抽查 AI 自己放行过哪些提醒、写了什么理由，以及这条理由 dgate 有没有亲自核对过（`evidence=documented(verified)` 表示核对通过，`evidence=<none>(unverified)` 表示只是 AI 的一面之词）。
 
 ## 快速开始
 
@@ -70,8 +70,12 @@ dgate --dry-run
 dgate log
 dgate log --dismissed --repo .
 
-# 明确放行当前这次改动
+# 明确放行当前这次改动（记为"未经验证的自我声明"）
 dgate --dismiss current --reason "这次改动是我明确要求的"
+
+# 更好：让 dgate 自己核对。只有当 diff 里新增了 @invariant 说明注释、
+# 或修改了文档文件时才放行，否则直接拒绝。
+dgate --dismiss current --reason "已记录在案" --evidence documented
 ```
 
 ## 精简规则文件示例（`~/.config/dgate/config.toml`）

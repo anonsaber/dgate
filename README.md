@@ -29,19 +29,19 @@ Even as frontier coding models keep improving, three practical friction points d
 ## How It Works (Trigger Flow)
 
 ```text
-SessionStart hook  ──▶  dgate context / dgate hook agy  (0 ms, offline)
+SessionStart hook  ──▶  dgate context / dgate hook agy  (offline, no API call)
                         Injects your bootstrap_prompt (max 1024 chars) once per session.
 
 AI writes code     ──▶  ... (no per-turn overhead) ...
 
 Stop hook /        ──▶  dgate checks current git diff silently in the background:
-git pre-push             1. Layer 1 (local, 0 ms, offline): deterministic rules + @invariant hard locks.
+git pre-push             1. Layer 1 (local, offline, no API call): deterministic rules + @invariant hard locks.
                             Any hit exits 2 (BLOCKED) with exact file:line — never auto-bypassed.
                          2. Layer 2 (optional, ~1 s): checks doc/spec drift, undocumented workarounds,
                             and your custom semantic rules. Hits exit 2 (VERIFY) for AI self-check.
 
 AI resolves        ──▶  Fixes genuine misses silently, OR runs `dgate --dismiss current --reason "..." --evidence ...`
-                        before replying to you. Identical passed/dismissed diffs return 0 in 0 ms.
+                        before replying to you. Identical passed/dismissed diffs return 0 immediately from cache.
 ```
 
 ---
@@ -53,7 +53,7 @@ AI resolves        ──▶  Fixes genuine misses silently, OR runs `dgate --di
 | **`AGENTS.md` / `CLAUDE.md`** | Prompt context | High-level project conventions & architecture | Soft prompt fades after 20–30 turns; duplicated per repo |
 | **`pre-commit` / Linters** | On commit / manual | Formatting, syntax, static lints | Doesn't stop AI mid-session; can't check doc drift or `@invariant` intent |
 | **CI** | After push / PR | Full builds, integration & E2E test suites | Slow feedback loop; doesn't prevent local session drift |
-| **`dgate`** | `SessionStart`, `Stop`, `pre-push` | 0 ms `@invariant` locks + local rules + fresh per-diff semantic checks across all tools | Not a compiler, linter, or test suite — complements them |
+| **`dgate`** | `SessionStart`, `Stop`, `pre-push` | offline `@invariant` locks + local rules + fresh per-diff semantic checks across all tools | Not a compiler, linter, or test suite — complements them |
 
 ---
 
@@ -64,7 +64,7 @@ AI resolves        ──▶  Fixes genuine misses silently, OR runs `dgate --di
 - **What leaves your machine (only when Layer 2 is enabled)**: `dgate` sends your **current git diff + matched repository doc snippets** to `generativelanguage.googleapis.com`.
 - **Hard privacy boundaries**:
   - Any repo matching `local_only_paths` runs **Layer 1 only** and **never** calls any external API.
-  - Repos with no docs and no custom `mode = "all"` rules skip Layer 2 in 0 ms.
+  - Repos with no docs and no custom `mode = "all"` rules skip Layer 2 entirely (no API call).
   - The API key lives only in `~/.config/dgate/.env` (`chmod 600`) or `DGATE_GEMINI_API_KEY` — never in `config.toml` or your repos.
   - `dgate log` stores metadata only outside your repos (`~/.local/state/dgate/events.jsonl`, `0600`) — **never source code or secrets**.
   - Transient Layer 2 failures retry automatically (`max_retries = 2`, `retry_backoff_base = 5s`, `retry_backoff_max = 10s`) and **fail open** (exit `0`) unless `--strict-api` is set.
@@ -84,7 +84,7 @@ AI resolves        ──▶  Fixes genuine misses silently, OR runs `dgate --di
 
 ## What It Looks Like in Practice
 
-**Layer 1 `BLOCKED` (`@invariant` lock, 0 ms local):**
+**Layer 1 `BLOCKED` (`@invariant` lock, local, no API call):**
 ```text
 [dgate] BLOCKED (Layer 1 local check: 1 issue(s) | diff=a1b2c3d4e5f67890)
   - internal/retry/backoff.go:14 [invariant_protection] // @invariant: Do not replace custom backoff loop with ticker; kernel timers drift under suspend.

@@ -29,19 +29,19 @@
 ## 工作流程（什么时候触发）
 
 ```text
-SessionStart 钩子  ──▶  dgate context / dgate hook agy（0 ms、纯离线）
+SessionStart 钩子  ──▶  dgate context / dgate hook agy（纯离线、不调 API）
                         会话开始时注入一次 bootstrap_prompt（上限 1024 非空白字符）。
 
 AI 正常写代码      ──▶  ……（每轮对话零额外开销）……
 
 Stop 钩子 /        ──▶  dgate 在后台静默检查当前 git diff：
-git pre-push             1. Layer 1（本地 0 ms、离线）：确定性规则 + @invariant 防误改硬锁。
+git pre-push             1. Layer 1（本地离线、不调 API）：确定性规则 + @invariant 防误改硬锁。
                             命中即退出码 2（BLOCKED），给出精确文件与行号，永不自动跳过。
                          2. Layer 2（可选，约 1 秒）：检查文档漂移、未记录的妥协与你的自定义语义规则。
                             命中退出码 2（VERIFY），交由主 AI 后台自查。
 
 AI 后台闭环        ──▶  真漏了就默默改好，或执行 `dgate --dismiss current --reason "..." --evidence ...`
-                        再回复你。相同的已通过/已放行 diff 0 ms 缓存直接放行。
+                        再回复你。相同的已通过/已放行 diff 走缓存直接放行。
 ```
 
 ---
@@ -53,7 +53,7 @@ AI 后台闭环        ──▶  真漏了就默默改好，或执行 `dgate --
 | **`AGENTS.md` / `CLAUDE.md`** | 会话上下文 | 项目约定、架构背景 | 聊久了容易淡忘；每个仓库都要单独维护 |
 | **`pre-commit` / Linters** | 提交时 / 手动 | 格式、语法、静态规范 | 拦不住会话中途跑偏；看不懂文档漂移或 `@invariant` 意图 |
 | **CI** | Push / PR 后 | 全量编译、集成与 E2E 测试 | 反馈慢；防止不了本地开发过程中的规则漂移 |
-| **`dgate`** | `SessionStart`、`Stop`、`pre-push` | 跨工具统一 0 ms `@invariant` 硬锁 + 本地规则 + 每次全新审 diff 的语义检查 | 不替代编译器、Linter 或测试套件，而是互补 |
+| **`dgate`** | `SessionStart`、`Stop`、`pre-push` | 跨工具统一离线 `@invariant` 硬锁 + 本地规则 + 每次全新审 diff 的语义检查 | 不替代编译器、Linter 或测试套件，而是互补 |
 
 ---
 
@@ -64,7 +64,7 @@ AI 后台闭环        ──▶  真漏了就默默改好，或执行 `dgate --
 - **开启 Layer 2 时会发出什么数据**：仅把**当前 git diff 与匹配到的仓库文档片段**发送给 `generativelanguage.googleapis.com`。
 - **硬隐私保障**：
   - 命中 `local_only_paths` 的私密/公司仓库**只跑 Layer 1**，绝不发起任何外部请求。
-  - 没有文档且未启用 `mode = "all"` 规则的仓库，0 ms 自动跳过 Layer 2。
+  - 没有文档且未启用 `mode = "all"` 规则的仓库，直接跳过 Layer 2，不调 API。
   - API Key 只放在 `~/.config/dgate/.env`（`chmod 600`）或环境变量 `DGATE_GEMINI_API_KEY`，绝不写入 `config.toml` 或业务仓库。
   - 审计日志 `dgate log` 存在仓库之外（`~/.local/state/dgate/events.jsonl`，`0600`），**只记元数据，绝不保存源码或密钥**。
   - Layer 2 遇到临时网络/接口异常会自动重试（默认 `max_retries = 2`，退避 `5s`–`10s` 可配），全部失败默认 **fail-open**（退出码 `0` 不卡死本地开发；CI 可加 `--strict-api` 严格报错）。
@@ -84,7 +84,7 @@ AI 后台闭环        ──▶  真漏了就默默改好，或执行 `dgate --
 
 ## 真实拦截与审计输出示例
 
-**Layer 1 `BLOCKED`（`@invariant` 硬锁，本地 0 ms）：**
+**Layer 1 `BLOCKED`（`@invariant` 硬锁，本地离线、不调 API）：**
 ```text
 [dgate] BLOCKED (Layer 1 local check: 1 issue(s) | diff=a1b2c3d4e5f67890)
   - internal/retry/backoff.go:14 [invariant_protection] // @invariant: Do not replace custom backoff loop with ticker; kernel timers drift under suspend.

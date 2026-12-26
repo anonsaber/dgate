@@ -2418,3 +2418,44 @@ func TestLayer2APIRetry(t *testing.T) {
 		assertDurations(t, *sleeps, []time.Duration{5 * time.Second, 10 * time.Second})
 	})
 }
+
+func TestExampleConfigLoadsAndActivatesDefaultRules(t *testing.T) {
+	t.Setenv("DGATE_LOG_FILE", filepath.Join(t.TempDir(), "events.jsonl"))
+	exampleCfg, err := filepath.Abs(filepath.Join("..", "..", "examples", "config.example.toml"))
+	if err != nil {
+		t.Fatalf("resolve example config path: %v", err)
+	}
+
+	var outCtx, errCtx bytes.Buffer
+	if rc := Run([]string{"context", "--config", exampleCfg}, &outCtx, &errCtx); rc != 0 {
+		t.Fatalf("expected example config context exit 0, got rc=%d out=%q err=%q", rc, outCtx.String(), errCtx.String())
+	}
+	if !strings.Contains(outCtx.String(), "[dgate bootstrap_prompt (546/1024 chars)]") {
+		t.Fatalf("expected 546/1024 bootstrap_prompt header, got %q", outCtx.String())
+	}
+
+	repo := initTempGitRepo(t, false)
+	var outDry, errDry bytes.Buffer
+	if rc := Run([]string{"--repo", repo, "--config", exampleCfg, "--dry-run"}, &outDry, &errDry); rc != 0 {
+		t.Fatalf("expected dry-run exit 0 with example config, got rc=%d out=%q err=%q", rc, outDry.String(), errDry.String())
+	}
+	var rep gateReport
+	if err := json.Unmarshal(outDry.Bytes(), &rep); err != nil {
+		t.Fatalf("parse dry-run JSON: %v (out=%q)", err, outDry.String())
+	}
+	if rep.BootstrapPromptChars != 546 {
+		t.Fatalf("expected bootstrap_prompt_chars=546, got %d", rep.BootstrapPromptChars)
+	}
+	foundOverEng := false
+	for _, q := range rep.Questions {
+		if q == "unnecessary_over_engineering" {
+			foundOverEng = true
+		}
+		if q == "prefer_real_e2e_over_mocks" {
+			t.Fatalf("expected prefer_real_e2e_over_mocks to be commented out by default, got questions=%v", rep.Questions)
+		}
+	}
+	if !foundOverEng {
+		t.Fatalf("expected unnecessary_over_engineering active in dry-run questions, got %v", rep.Questions)
+	}
+}

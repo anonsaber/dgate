@@ -37,7 +37,7 @@ A quiet background guardrail for AI coding tools (**Claude Code**, **Antigravity
 curl -fsSL https://raw.githubusercontent.com/anonsaber/dgate/main/install.sh | bash
 ```
 
-The installer downloads the latest release for your platform, verifies its SHA-256 checksum, puts the `dgate` binary on your `PATH` (default `~/.local/bin`), and walks you through connecting your AI tools (Antigravity, Claude Code, Codex CLI, and the global Git `pre-push` hook) plus the optional Layer 2 smart reminders—all questions are optional and it never touches your other settings. For unattended/scripted installs, set `DGATE_NONINTERACTIVE=y` and the `DGATE_INSTALL_*` / `DGATE_GEMINI_API_KEY` environment variables (see the header comments of [`install.sh`](install.sh)).
+The installer downloads the latest release for your platform, verifies its SHA-256 checksum, puts the `dgate` binary on your `PATH` (default `~/.local/bin`), seeds a default `~/.config/dgate/config.toml` (with a concise `bootstrap_prompt` and the `unnecessary_over_engineering` Layer 2 rule when no config exists yet—never overwriting an existing file), and walks you through connecting your AI tools (Antigravity, Claude Code, Codex CLI, and the global Git `pre-push` hook) plus the optional Layer 2 smart reminders—all questions are optional and it never touches your other settings. For unattended/scripted installs, set `DGATE_NONINTERACTIVE=y` and the `DGATE_INSTALL_*` / `DGATE_GEMINI_API_KEY` environment variables (see the header comments of [`install.sh`](install.sh)).
 
 **Manual install** (if you prefer doing it by hand):
 

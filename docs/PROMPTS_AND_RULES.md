@@ -2,7 +2,7 @@
 
 **English** | [简体中文](PROMPTS_AND_RULES.zh-CN.md)
 
-This guide explains every prompt surface in `dgate` (as of `v2.0.0`), when each one runs, how to write low-false-positive Layer 2 rules, how overrides stack across global and repo configs, and how to decide where a rule belongs.
+This guide explains every prompt surface in `dgate` (as of `v2.1.0`), when each one runs, how to write low-false-positive Layer 2 rules, how overrides stack across global and repo configs, and how to decide where a rule belongs. Fresh installs via `install.sh` automatically seed a default `bootstrap_prompt` and the `unnecessary_over_engineering` Layer 2 rule when `~/.config/dgate/config.toml` does not exist yet (never overwriting an existing config).
 
 ---
 
@@ -63,24 +63,24 @@ Because the judge **cannot see your conversation**, an underspecified rule will 
 
 ### Copy-Pasteable Examples (`~/.config/dgate/config.toml`)
 
-#### Example 1: Prefer Real End-to-End Tests Over Brittle Mocks
+#### Example 1: Guard Against Unnecessary Over-Engineering (enabled by default on fresh installs)
+```toml
+[rules.unnecessary_over_engineering]
+mode = "all"
+instructions = "Does the GIT DIFF introduce obvious over-engineering or reinvent the wheel where existing helpers, stdlib/native features, or a popular maintained open-source library should be used?"
+true_description = "Adds single-use abstractions, unused layers/hooks, or substantial hand-rolled code for common functionality better handled by existing helpers, stdlib/native features, or a popular maintained library."
+false_description = "Minimal direct code, necessary validation, error handling, security, dedicated tests, needed modularity, or hand-rolled code required by zero-dependency constraints / @invariant."
+hint = "Simplify unnecessary abstractions and avoid reinventing the wheel—reuse existing helpers, stdlib/native features, or a popular maintained library (never cut validation, error handling, or security)."
+```
+
+#### Example 2: Prefer Real End-to-End Tests Over Brittle Mocks (optional, commented out in default config)
 ```toml
 [rules.prefer_real_e2e_over_mocks]
 mode = "all"
 instructions = "Does the GIT DIFF replace or bypass real end-to-end verification with brittle mocks or stubs?"
-true_description = "Tests mock out core internal modules or integration paths instead of exercising real end-to-end behavior."
-false_description = "Tests exercise real end-to-end flows, use real local servers/databases/temp repos, or only mock unavoidable external third-party network boundaries."
+true_description = "Tests mock out core integration paths instead of exercising real end-to-end behavior."
+false_description = "Tests exercise real end-to-end flows or only mock unavoidable external network boundaries."
 hint = "Prefer real end-to-end verification over brittle mocks for core integration paths."
-```
-
-#### Example 2: Guard Against Unnecessary Over-Engineering
-```toml
-[rules.unnecessary_over_engineering]
-mode = "all"
-instructions = "Does the GIT DIFF introduce speculative abstraction layers, unused configurability, or premature frameworks not needed by the current change?"
-true_description = "Adds unused interfaces, plugin/factory hierarchies, dead feature flags, or multi-layer wrappers around a single straightforward use case."
-false_description = "Direct, minimal implementation; OR clearly justified input validation, error handling, security checks, tests, or modular helpers reused across multiple call sites."
-hint = "Keep the change minimal and direct; remove speculative abstractions that are not needed right now (or dismiss if explicitly requested)."
 ```
 
 ---

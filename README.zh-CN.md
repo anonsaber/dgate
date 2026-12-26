@@ -37,7 +37,7 @@
 curl -fsSL https://raw.githubusercontent.com/anonsaber/dgate/main/install.sh | bash
 ```
 
-安装脚本会自动下载对应平台的最新版本、校验 SHA-256、把 `dgate` 装进 `PATH`（默认 `~/.local/bin`），再一步步问你要不要接入已检测到的工具（Antigravity、Claude Code、Codex CLI、Git 全局 `pre-push` 钩子）以及是否开启 Layer 2 智能提醒——每一步都可跳过，不会覆盖你的其他设置。如需无人值守安装，可设置 `DGATE_NONINTERACTIVE=y` 及 `DGATE_INSTALL_*` / `DGATE_GEMINI_API_KEY` 环境变量（详见 [`install.sh`](install.sh) 顶部注释）。
+安装脚本会自动下载对应平台的最新版本、校验 SHA-256、把 `dgate` 装进 `PATH`（默认 `~/.local/bin`），在还没有 `~/.config/dgate/config.toml` 时写入一份开箱即用的默认配置（含 `bootstrap_prompt` 与 `unnecessary_over_engineering` Layer 2 规则，绝不覆盖已有配置），再一步步问你要不要接入已检测到的工具（Antigravity、Claude Code、Codex CLI、Git 全局 `pre-push` 钩子）以及是否开启 Layer 2 智能提醒——每一步都可跳过，不会覆盖你的其他设置。如需无人值守安装，可设置 `DGATE_NONINTERACTIVE=y` 及 `DGATE_INSTALL_*` / `DGATE_GEMINI_API_KEY` 环境变量（详见 [`install.sh`](install.sh) 顶部注释）。
 
 **手动安装**（如果你更喜欢自己动手）：
 

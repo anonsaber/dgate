@@ -2,7 +2,7 @@
 
 [English](PROMPTS_AND_RULES.md) | **简体中文**
 
-这份指南用直白的话讲清楚 `dgate`（`v2.0.0`）里所有的提示词与规则机制：有哪些地方能写规则、它们什么时候生效、怎么写才不容易误报、多层配置谁覆盖谁，以及一条规矩到底该放在哪。
+这份指南用直白的话讲清楚 `dgate`（`v2.1.0`）里所有的提示词与规则机制：有哪些地方能写规则、它们什么时候生效、怎么写才不容易误报、多层配置谁覆盖谁，以及一条规矩到底该放在哪。通过 `install.sh` 全新安装时，如果 `~/.config/dgate/config.toml` 还不存在，会自动写入默认的 `bootstrap_prompt` 与 `unnecessary_over_engineering` Layer 2 规则（绝不覆盖已有配置）。
 
 ---
 
@@ -63,24 +63,24 @@
 
 ### 可直接复制使用的示例（`~/.config/dgate/config.toml`）
 
-#### 示例 1：优先真实端到端测试，避免脆弱 Mock
+#### 示例 1：防止过度设计与重复造轮子（全新安装默认启用）
+```toml
+[rules.unnecessary_over_engineering]
+mode = "all"
+instructions = "Does the GIT DIFF introduce obvious over-engineering or reinvent the wheel where existing helpers, stdlib/native features, or a popular maintained open-source library should be used?"
+true_description = "Adds single-use abstractions, unused layers/hooks, or substantial hand-rolled code for common functionality better handled by existing helpers, stdlib/native features, or a popular maintained library."
+false_description = "Minimal direct code, necessary validation, error handling, security, dedicated tests, needed modularity, or hand-rolled code required by zero-dependency constraints / @invariant."
+hint = "Simplify unnecessary abstractions and avoid reinventing the wheel—reuse existing helpers, stdlib/native features, or a popular maintained library (never cut validation, error handling, or security)."
+```
+
+#### 示例 2：优先真实端到端测试，避免脆弱 Mock（默认配置中以注释形式提供，按需取消注释）
 ```toml
 [rules.prefer_real_e2e_over_mocks]
 mode = "all"
 instructions = "Does the GIT DIFF replace or bypass real end-to-end verification with brittle mocks or stubs?"
-true_description = "Tests mock out core internal modules or integration paths instead of exercising real end-to-end behavior."
-false_description = "Tests exercise real end-to-end flows, use real local servers/databases/temp repos, or only mock unavoidable external third-party network boundaries."
+true_description = "Tests mock out core integration paths instead of exercising real end-to-end behavior."
+false_description = "Tests exercise real end-to-end flows or only mock unavoidable external network boundaries."
 hint = "Prefer real end-to-end verification over brittle mocks for core integration paths."
-```
-
-#### 示例 2：防止过度设计（明确放行校验、错误处理、安全与测试）
-```toml
-[rules.unnecessary_over_engineering]
-mode = "all"
-instructions = "Does the GIT DIFF introduce speculative abstraction layers, unused configurability, or premature frameworks not needed by the current change?"
-true_description = "Adds unused interfaces, plugin/factory hierarchies, dead feature flags, or multi-layer wrappers around a single straightforward use case."
-false_description = "Direct, minimal implementation; OR clearly justified input validation, error handling, security checks, tests, or modular helpers reused across multiple call sites."
-hint = "Keep the change minimal and direct; remove speculative abstractions that are not needed right now (or dismiss if explicitly requested)."
 ```
 
 ---

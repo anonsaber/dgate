@@ -687,8 +687,8 @@ write_env_key() {
 }
 
 ensure_config_file() {
-  # Create a Layer 1 rules file when absent, and make it private. Never
-  # writes an api_key into it.
+  # Create a default rules file when absent, and make it private. Never
+  # overwrites an existing config.toml and never writes an api_key into it.
   mkdir -p "$CONFIG_DIR"
   chmod 700 "$CONFIG_DIR"
   if [ ! -f "$CONFIG_FILE" ]; then
@@ -699,6 +699,30 @@ ensure_config_file() {
         printf '# All options: https://github.com/%s/blob/main/examples/config.example.toml\n' "$REPO_SLUG"
         printf '# The Layer 2 API key does NOT belong here; put it in %s as\n' "$ENV_FILE"
         printf '#   %s=<your-google-ai-studio-key>\n' "$ENV_KEY"
+        printf '# Disable any rule below (or a built-in rule) with `enabled = false`.\n\n'
+        cat <<'DEFAULT_CONFIG'
+bootstrap_prompt = """
+Vibe-coding first: plain language, zero flattery—push back on flaws directly. Lead with impact, options (pros/cons), and your pick; keep code details in code unless asked.
+Read relevant code first. For non-trivial choices, debate alternatives and failure modes (self-debate or peer agents when available) and share a brief plan before coding.
+Keep solutions minimal and avoid reinventing the wheel: reuse existing code, stdlib, or popular maintained libraries over large custom builds. Never cut validation, error handling, security, or dedicated tests.
+Mark deliberate workarounds with @invariant + repo docs. End with unchecked risks.
+"""
+
+[rules.unnecessary_over_engineering]
+mode = "all"
+instructions = "Does the GIT DIFF introduce obvious over-engineering or reinvent the wheel where existing helpers, stdlib/native features, or a popular maintained open-source library should be used?"
+true_description = "Adds single-use abstractions, unused layers/hooks, or substantial hand-rolled code for common functionality better handled by existing helpers, stdlib/native features, or a popular maintained library."
+false_description = "Minimal direct code, necessary validation, error handling, security, dedicated tests, needed modularity, or hand-rolled code required by zero-dependency constraints / @invariant."
+hint = "Simplify unnecessary abstractions and avoid reinventing the wheel—reuse existing helpers, stdlib/native features, or a popular maintained library (never cut validation, error handling, or security)."
+
+# Optional: uncomment to guard against brittle mocks replacing real E2E tests.
+#[rules.prefer_real_e2e_over_mocks]
+#mode = "all"
+#instructions = "Does the GIT DIFF replace or bypass real end-to-end verification with brittle mocks or stubs?"
+#true_description = "Tests mock out core integration paths instead of exercising real end-to-end behavior."
+#false_description = "Tests exercise real end-to-end flows or only mock unavoidable external network boundaries."
+#hint = "Prefer real end-to-end verification over brittle mocks for core integration paths."
+DEFAULT_CONFIG
       } >"$CONFIG_FILE"
     )
     log "==> Created rules file: ${CONFIG_FILE}"

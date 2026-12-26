@@ -2,7 +2,10 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-A quiet background **rule-enforcement and memory engine** for AI coding tools (**Claude Code**, **Antigravity**, **Codex CLI**, **Omnigent**, and **Git**).
+Two configurable gates for AI-written code, running quietly in the background of **Claude Code**, **Antigravity**, **Codex CLI**, **Omnigent**, and **Git**:
+
+- **Gate 1 — local, deterministic, offline**: checks your diff in milliseconds with no network and no API key (`@invariant` protection plus toggleable/customizable starter checks like comment language and inline tests).
+- **Gate 2 — a Decision 2 semantic judge (optional)**: an independent model (`gemini-decision-2`) that reads only your diff and repo docs to catch what static rules can't—doc drift, spec contradictions, undocumented workarounds, and any custom semantic rules you add.
 
 **You write the rulebook; `dgate` makes sure your AI actually remembers it** (*Deterministic First, Semantic Last, Silent Loop*). Instead of imposing someone else's style guide, `dgate` gives you one place to enforce *your* conventions, protect *your* `@invariant` decisions, and resolve drift silently in the background.
 

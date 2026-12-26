@@ -102,6 +102,7 @@ For full rules file options (per-repo `[[scopes]]`, folder-level `.dgate/project
 ## Further Reading
 
 - [`docs/PROMPTS_AND_RULES.md`](docs/PROMPTS_AND_RULES.md) — Practical guide to `bootstrap_prompt`, Layer 2 rules, timing, and override precedence
+- [`docs/EVALUATION.md`](docs/EVALUATION.md) — 20-scenario `v2.1.0` live evaluation (Layer 1: 4/4, Layer 2 recall: 6/6, 0 effective false positives on clean code, median 987 ms / 1,585 tokens)
 - [`docs/FEATURES.md`](docs/FEATURES.md) — Full feature list and boundaries
 - [`docs/DESIGN.md`](docs/DESIGN.md) — Architecture, rule priority, and technical details
 - [`docs/PAIN_POINTS.md`](docs/PAIN_POINTS.md) & [`docs/SCOPE_REDUCTION.md`](docs/SCOPE_REDUCTION.md) — Why `dgate` is designed this way

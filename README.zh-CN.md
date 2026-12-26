@@ -102,6 +102,7 @@ bootstrap_prompt = "汇报结论请说人话，先讲对我的影响和可选方
 ## 延伸阅读
 
 - [`docs/PROMPTS_AND_RULES.zh-CN.md`](docs/PROMPTS_AND_RULES.zh-CN.md) — 提示词与规则使用指南（`bootstrap_prompt`、Layer 2 规则写法、触发时机与优先级）
+- [`docs/EVALUATION.zh-CN.md`](docs/EVALUATION.zh-CN.md) — `v2.1.0` 20 场景实测报告（Layer 1 4/4、Layer 2 召回 6/6、正常代码有效零误报，API 中位耗时 987 ms / 1,585 tokens）
 - [`docs/FEATURES.md`](docs/FEATURES.md) — 功能清单与边界说明
 - [`docs/DESIGN.md`](docs/DESIGN.md) — 详细架构、优先级与技术细节
 - [`docs/PAIN_POINTS.md`](docs/PAIN_POINTS.md) & [`docs/SCOPE_REDUCTION.md`](docs/SCOPE_REDUCTION.md) — 为什么这样设计

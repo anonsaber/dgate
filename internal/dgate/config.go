@@ -11,7 +11,7 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
-const maxUserInfoChars = 512
+const maxBootstrapPromptChars = 1024
 
 // envFileName is the secret file that holds the Layer 2 API key. It is
 // resolved next to the global config.toml (default ~/.config/dgate/.env) so
@@ -123,7 +123,7 @@ func deprecatedConfigAPIKeyWarning(configPath string) string {
 
 // countNonWhitespaceChars counts Unicode characters excluding whitespace so
 // multibyte scripts and concise English lines are measured fairly against
-// the 512-char cap.
+// the 1024-char cap.
 func countNonWhitespaceChars(text string) int {
 	count := 0
 	for _, r := range text {
@@ -184,7 +184,7 @@ type fileConfig struct {
 	LogEnabled         *bool                   `toml:"log_enabled"`
 	LogMaxBytes        *int64                  `toml:"log_max_bytes"`
 	AllowProjectConfig *bool                   `toml:"allow_project_config"`
-	UserInfo           string                  `toml:"userinfo"`
+	BootstrapPrompt    string                  `toml:"bootstrap_prompt"`
 	Rules              map[string]userRuleSpec `toml:"rules"`
 	Scopes             []scopeConfig           `toml:"scopes"`
 }
@@ -225,22 +225,22 @@ func resolveMatchingScopes(repoRoot string, scopes []scopeConfig) (*bool, *bool,
 	return localOnly, lintReminder, threshold, rules
 }
 
-// userInfoLimitError marks a userinfo value that exceeds the hard cap so the
+// bootstrapPromptLimitError marks a bootstrap_prompt value that exceeds the hard cap so the
 // caller can report it as a BLOCKED gate result instead of a config error.
-type userInfoLimitError struct {
+type bootstrapPromptLimitError struct {
 	count int
 }
 
-func (e *userInfoLimitError) Error() string {
+func (e *bootstrapPromptLimitError) Error() string {
 	return fmt.Sprintf(
-		"config.toml userinfo exceeds the hard %d-character limit (%d/%d non-whitespace chars); trim it to stay concise",
-		maxUserInfoChars, e.count, maxUserInfoChars,
+		"config.toml bootstrap_prompt exceeds the hard %d-character limit (%d/%d non-whitespace chars); trim it to stay concise",
+		maxBootstrapPromptChars, e.count, maxBootstrapPromptChars,
 	)
 }
 
-func isUserInfoLimitError(err error) bool {
-	var ul *userInfoLimitError
-	return errors.As(err, &ul)
+func isBootstrapPromptLimitError(err error) bool {
+	var bl *bootstrapPromptLimitError
+	return errors.As(err, &bl)
 }
 
 // loadConfig reads and validates the TOML config file at path.
@@ -266,11 +266,11 @@ func loadConfig(path string) (cfg fileConfig, exists bool, legacyAPIKey bool, er
 			legacyAPIKey = true
 		}
 	}
-	cfg.UserInfo = strings.TrimSpace(cfg.UserInfo)
-	if cfg.UserInfo != "" {
-		n := countNonWhitespaceChars(cfg.UserInfo)
-		if n > maxUserInfoChars {
-			return fileConfig{}, true, legacyAPIKey, &userInfoLimitError{count: n}
+	cfg.BootstrapPrompt = strings.TrimSpace(cfg.BootstrapPrompt)
+	if cfg.BootstrapPrompt != "" {
+		n := countNonWhitespaceChars(cfg.BootstrapPrompt)
+		if n > maxBootstrapPromptChars {
+			return fileConfig{}, true, legacyAPIKey, &bootstrapPromptLimitError{count: n}
 		}
 	}
 	return cfg, true, legacyAPIKey, nil

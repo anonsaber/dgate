@@ -86,7 +86,7 @@ func runHookAgy(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 }
 
-// agySessionStart injects the config.toml userinfo (if any) as a system
+// agySessionStart injects the config.toml bootstrap_prompt (if any) as a system
 // message by running the same `dgate context` code path.
 func agySessionStart(configFile string, stdout io.Writer) int {
 	var out, errOut strings.Builder
@@ -95,7 +95,7 @@ func agySessionStart(configFile string, stdout io.Writer) int {
 	message := strings.TrimSpace(out.String())
 	if rc != 0 {
 		// On failure the reason lands on stderr (e.g. a BLOCKED
-		// userinfo-limit error); forward it as the message instead.
+		// bootstrap_prompt-limit error); forward it as the message instead.
 		message = strings.TrimSpace(errOut.String())
 	}
 	if message == "" {

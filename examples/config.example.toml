@@ -63,9 +63,9 @@
 #  "/srv/secret/*",
 #]
 
-# User profile and communication style, injected via `dgate context` on SessionStart.
-# Hard limit: 512 non-whitespace characters (exceeding it exits 2 and blocks).
-userinfo = """
+# Session-start bootstrap prompt, injected via `dgate context` on SessionStart.
+# Hard limit: 1024 non-whitespace characters (exceeding it exits 2 and blocks).
+bootstrap_prompt = """
 I am primarily a vibe-coding user without much programming background.
 Report conclusions in plain, everyday language and lead with the practical
 impact and concrete options (what changes for me, pros/cons, and your

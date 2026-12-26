@@ -2,7 +2,7 @@
 #
 # Strict security whitelist: ONLY `lint_reminder`, `[rules.<name>]`, and
 # `[[paths]]` are accepted here. Security-sensitive global keys (api_key,
-# endpoint, model, local_only*, log_*, userinfo, threshold, max_tokens,
+# endpoint, model, local_only*, log_*, bootstrap_prompt, threshold, max_tokens,
 # timeout, max_retries, allow_project_config, scopes) are strictly ignored
 # with a stderr warning.
 

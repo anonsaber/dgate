@@ -63,7 +63,7 @@ type gateReport struct {
 	LocalFindings        []localFinding       `json:"local_findings,omitempty"`
 	Triggered            []ruleFinding        `json:"triggered,omitempty"`
 	LintReminder         string               `json:"lint_reminder,omitempty"`
-	UserInfoChars        int                  `json:"userinfo_chars,omitempty"`
+	BootstrapPromptChars int                  `json:"bootstrap_prompt_chars,omitempty"`
 }
 
 func envOrDefault(key, fallback string) string {
@@ -78,7 +78,7 @@ func envOrDefault(key, fallback string) string {
 // setting belongs or where the API key goes.
 func printMainHelp(w io.Writer, fs *flag.FlagSet) {
 	fmt.Fprintf(w, "dgate — blocks AI-generated diffs that violate English-only code, hide tests inline, or tamper with @invariant code.\n\n")
-	fmt.Fprintf(w, "Usage:\n  dgate [flags]            check the current repository\n  dgate context            print the configured userinfo (used by AI tool hooks)\n  dgate hook agy           Antigravity SessionStart/Stop hook\n  dgate log                inspect the local audit log\n  dgate version            print the version\n\n")
+	fmt.Fprintf(w, "Usage:\n  dgate [flags]            check the current repository\n  dgate context            print the configured bootstrap_prompt (used by AI tool hooks)\n  dgate hook agy           Antigravity SessionStart/Stop hook\n  dgate log                inspect the local audit log\n  dgate version            print the version\n\n")
 
 	fmt.Fprintf(w, "Flags:\n")
 	fs.SetOutput(w)
@@ -91,7 +91,7 @@ Where settings live (highest precedence wins):
 
   2. Global settings: ~/.config/dgate/config.toml   (--config / DGATE_CONFIG_FILE)
      model, endpoint, threshold, timeout, max_retries, retry_backoff_base,
-     retry_backoff_max, local_only_paths, log_*, userinfo, lint_reminder,
+     retry_backoff_max, local_only_paths, log_*, bootstrap_prompt, lint_reminder,
      [rules.<name>], [[scopes]] (per-repo overrides).
 
   3. Layer 2 API key: ~/.config/dgate/.env   (NOT config.toml)
@@ -227,7 +227,7 @@ func runContextWithEvent(args []string, eventName string, stdout, stderr io.Writ
 	cfg, exists, _, err := loadConfig(expandHomePath(*configFile))
 	auditCfg := resolveAuditSettings(cfg)
 	if err != nil {
-		if isUserInfoLimitError(err) {
+		if isBootstrapPromptLimitError(err) {
 			fmt.Fprintf(stderr, "[dgate] BLOCKED: %v\n", err)
 		} else {
 			fmt.Fprintf(stderr, "[dgate] config error: %v\n", err)
@@ -243,11 +243,11 @@ func runContextWithEvent(args []string, eventName string, stdout, stderr io.Writ
 		Event:  eventName,
 		Status: "pass",
 	})
-	if !exists || cfg.UserInfo == "" {
+	if !exists || cfg.BootstrapPrompt == "" {
 		return 0
 	}
-	count := countNonWhitespaceChars(cfg.UserInfo)
-	fmt.Fprintf(stdout, "[dgate userinfo (%d/%d chars)]\n%s\n", count, maxUserInfoChars, cfg.UserInfo)
+	count := countNonWhitespaceChars(cfg.BootstrapPrompt)
+	fmt.Fprintf(stdout, "[dgate bootstrap_prompt (%d/%d chars)]\n%s\n", count, maxBootstrapPromptChars, cfg.BootstrapPrompt)
 	return 0
 }
 
@@ -332,7 +332,7 @@ func runWithEvent(args []string, eventName string, stdout, stderr io.Writer) int
 	cfg, _, legacyAPIKey, cfgErr := loadConfig(expandHomePath(*configFile))
 	auditCfg := resolveAuditSettings(cfg)
 	if cfgErr != nil {
-		if isUserInfoLimitError(cfgErr) {
+		if isBootstrapPromptLimitError(cfgErr) {
 			fmt.Fprintf(stderr, "[dgate] BLOCKED: %v\n", cfgErr)
 		} else {
 			fmt.Fprintf(stderr, "[dgate] config error: %v\n", cfgErr)
@@ -504,9 +504,9 @@ func runWithEvent(args []string, eventName string, stdout, stderr io.Writer) int
 		fmt.Fprintf(stderr, "[dgate] note: %s\n", line)
 	}
 
-	userInfoCount := 0
-	if cfg.UserInfo != "" {
-		userInfoCount = countNonWhitespaceChars(cfg.UserInfo)
+	bootstrapPromptCount := 0
+	if cfg.BootstrapPrompt != "" {
+		bootstrapPromptCount = countNonWhitespaceChars(cfg.BootstrapPrompt)
 	}
 
 	cachePath := filepath.Join(gitDir, ".dgate_cache.json")
@@ -636,7 +636,7 @@ func runWithEvent(args []string, eventName string, stdout, stderr io.Writer) int
 	localOnly := matchesLocalOnlyPaths(repoRoot, cfg.LocalOnlyPaths) || (scopeLocalOnly != nil && *scopeLocalOnly)
 
 	if !*dryRun && len(localFindings) > 0 {
-		emitLocalBlock(auditCfg, repoRoot, eventName, diffHash, localOnly, changedFiles, localFindings, lintReminderText, userInfoCount, *jsonOut, stdout, stderr)
+		emitLocalBlock(auditCfg, repoRoot, eventName, diffHash, localOnly, changedFiles, localFindings, lintReminderText, bootstrapPromptCount, *jsonOut, stdout, stderr)
 		return 2
 	}
 
@@ -651,13 +651,13 @@ func runWithEvent(args []string, eventName string, stdout, stderr io.Writer) int
 		})
 		if *jsonOut {
 			writeJSON(stdout, gateReport{
-				Status:        "pass",
-				Reason:        "local_only",
-				LocalOnly:     true,
-				DiffHash:      diffHash,
-				ChangedFiles:  changedFiles,
-				LintReminder:  lintReminderText,
-				UserInfoChars: userInfoCount,
+				Status:               "pass",
+				Reason:               "local_only",
+				LocalOnly:            true,
+				DiffHash:             diffHash,
+				ChangedFiles:         changedFiles,
+				LintReminder:         lintReminderText,
+				BootstrapPromptChars: bootstrapPromptCount,
 			})
 		} else {
 			if *verbose {
@@ -715,7 +715,7 @@ func runWithEvent(args []string, eventName string, stdout, stderr io.Writer) int
 			Questions:            dryQuestions,
 			LocalFindings:        localFindings,
 			LintReminder:         lintReminderText,
-			UserInfoChars:        userInfoCount,
+			BootstrapPromptChars: bootstrapPromptCount,
 		})
 		return 0
 	}
@@ -730,13 +730,13 @@ func runWithEvent(args []string, eventName string, stdout, stderr io.Writer) int
 		})
 		if *jsonOut {
 			writeJSON(stdout, gateReport{
-				Status:        "pass",
-				Reason:        "no_semantic_rules",
-				Mode:          mode,
-				DiffHash:      diffHash,
-				ChangedFiles:  changedFiles,
-				LintReminder:  lintReminderText,
-				UserInfoChars: userInfoCount,
+				Status:               "pass",
+				Reason:               "no_semantic_rules",
+				Mode:                 mode,
+				DiffHash:             diffHash,
+				ChangedFiles:         changedFiles,
+				LintReminder:         lintReminderText,
+				BootstrapPromptChars: bootstrapPromptCount,
 			})
 		} else {
 			if *verbose {
@@ -933,20 +933,20 @@ func runWithEvent(args []string, eventName string, stdout, stderr io.Writer) int
 	}
 
 	report := gateReport{
-		Status:        status,
-		Mode:          mode,
-		Model:         modelName,
-		Threshold:     thresholdVal,
-		DiffHash:      diffHash,
-		LatencyMS:     elapsedMS,
-		InputTokens:   inputTokens,
-		ChangedFiles:  changedFiles,
-		DocFilesUsed:  usedDocs,
-		Questions:     qNames,
-		Scores:        scores,
-		Triggered:     triggered,
-		LintReminder:  lintReminderText,
-		UserInfoChars: userInfoCount,
+		Status:               status,
+		Mode:                 mode,
+		Model:                modelName,
+		Threshold:            thresholdVal,
+		DiffHash:             diffHash,
+		LatencyMS:            elapsedMS,
+		InputTokens:          inputTokens,
+		ChangedFiles:         changedFiles,
+		DocFilesUsed:         usedDocs,
+		Questions:            qNames,
+		Scores:               scores,
+		Triggered:            triggered,
+		LintReminder:         lintReminderText,
+		BootstrapPromptChars: bootstrapPromptCount,
 	}
 
 	if status == "verify" {
@@ -1194,7 +1194,7 @@ func emitLocalBlock(
 	changedFiles []string,
 	localFindings []localFinding,
 	lintReminderText string,
-	userInfoCount int,
+	bootstrapPromptCount int,
 	jsonOut bool,
 	stdout, stderr io.Writer,
 ) {
@@ -1206,14 +1206,14 @@ func emitLocalBlock(
 		Layer1Hits: toAuditLayer1Hits(localFindings),
 	})
 	report := gateReport{
-		Status:        "blocked",
-		Reason:        "local_rule_violation",
-		LocalOnly:     localOnly,
-		DiffHash:      diffHash,
-		ChangedFiles:  changedFiles,
-		LocalFindings: localFindings,
-		LintReminder:  lintReminderText,
-		UserInfoChars: userInfoCount,
+		Status:               "blocked",
+		Reason:               "local_rule_violation",
+		LocalOnly:            localOnly,
+		DiffHash:             diffHash,
+		ChangedFiles:         changedFiles,
+		LocalFindings:        localFindings,
+		LintReminder:         lintReminderText,
+		BootstrapPromptChars: bootstrapPromptCount,
 	}
 	if jsonOut {
 		writeJSON(stdout, report)

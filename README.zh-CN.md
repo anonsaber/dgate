@@ -89,8 +89,8 @@ dgate --dismiss current --reason "已记录在案" --evidence documented
 # 私密目录：只跑本地检查，绝不向外发送代码
 local_only_paths = ["~/work/private", "~/clients/**"]
 
-# 告诉 AI 你习惯的沟通方式（会话开始时自动注入，最多 512 个非空白字符）
-userinfo = "汇报结论请说人话，先讲对我的影响和可选方案，不要堆底层术语。"
+# 告诉 AI 你习惯的沟通方式（会话开始时自动注入，最多 1024 个非空白字符）
+bootstrap_prompt = "汇报结论请说人话，先讲对我的影响和可选方案，不要堆底层术语。"
 
 # 不想要某条内置规则可以直接关掉
 #[rules.inline_unit_tests]
@@ -101,6 +101,7 @@ userinfo = "汇报结论请说人话，先讲对我的影响和可选方案，�
 
 ## 延伸阅读
 
+- [`docs/PROMPTS_AND_RULES.zh-CN.md`](docs/PROMPTS_AND_RULES.zh-CN.md) — 提示词与规则使用指南（`bootstrap_prompt`、Layer 2 规则写法、触发时机与优先级）
 - [`docs/FEATURES.md`](docs/FEATURES.md) — 功能清单与边界说明
 - [`docs/DESIGN.md`](docs/DESIGN.md) — 详细架构、优先级与技术细节
 - [`docs/PAIN_POINTS.md`](docs/PAIN_POINTS.md) & [`docs/SCOPE_REDUCTION.md`](docs/SCOPE_REDUCTION.md) — 为什么这样设计

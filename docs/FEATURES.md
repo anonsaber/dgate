@@ -35,7 +35,7 @@ Acts as a lightweight smoke detector rather than an authoritative code judge. Ru
 - **Single source of truth (`~/.config/dgate/config.toml`)**: manages rules, thresholds, privacy paths, audit logging, and user profile across **Claude Code, Antigravity (`dgate hook agy`), Codex CLI, Omnigent, and Git `pre-push`** without duplicating `AGENTS.md` across repos.
 - **Privacy isolation (`local_only_paths`)**: repos matching configured directory prefixes, `~`, `/**`, or symlink-aware globs run Layer 1 only and **never** send diffs externally.
 - **Zero-intrusion repo scopes (`[[scopes]]`)**: customize `local_only`, `lint_reminder`, `threshold`, and rule overrides per repo path inside global `config.toml` without placing any file inside business repositories.
-- **Safe-whitelist project config (`<repo>/.dgate/project.toml` + `[[paths]]`)**: optional single project file supporting repo-wide `[rules.*]`, `lint_reminder`, and folder-level `[[paths]]` (`dir/**`, `**/*.ext`, `dir/*`, `*.ext`). `ignore = true` skips English and inline-test checks while keeping `@invariant` protection enabled by default. An independent whitelist struct strictly rejects global security/transport keys (`api_key`, `endpoint`, `model`, `local_only*`, `log_*`, `userinfo`, `threshold`, etc.), and `allow_project_config = false` disables project files globally.
+- **Safe-whitelist project config (`<repo>/.dgate/project.toml` + `[[paths]]`)**: optional single project file supporting repo-wide `[rules.*]`, `lint_reminder`, and folder-level `[[paths]]` (`dir/**`, `**/*.ext`, `dir/*`, `*.ext`). `ignore = true` skips English and inline-test checks while keeping `@invariant` protection enabled by default. An independent whitelist struct strictly rejects global security/transport keys (`api_key`, `endpoint`, `model`, `local_only*`, `log_*`, `bootstrap_prompt`, `threshold`, etc.), and `allow_project_config = false` disables project files globally.
 
 ---
 
@@ -57,7 +57,7 @@ Acts as a lightweight smoke detector rather than an authoritative code judge. Ru
 
 ## 2. Two Zero-Cost Helpers (Both Toggleable)
 
-1. **Unified user profile injection (`dgate context`)**: injects `userinfo` from `config.toml` on `SessionStart` with 0 API calls (hard cap: 512 non-whitespace characters).
+1. **Unified bootstrap prompt injection (`dgate context`)**: injects `bootstrap_prompt` from `config.toml` on `SessionStart` with 0 API calls (hard cap: 1024 non-whitespace characters).
 2. **Stack-specific lint reminders (`lint_reminder`)**: emits a zero-cost reminder for the modified language stack (e.g., `go vet`, `cargo clippy`, `ruff check`, `npm run lint`, `clang-tidy`, `shellcheck`); silent on doc-only diffs.
 
 ---

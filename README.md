@@ -89,8 +89,8 @@ dgate --dismiss current --reason "workaround documented" --evidence documented
 # Private folders: local checks only, never upload diffs
 local_only_paths = ["~/work/private", "~/clients/**"]
 
-# Tell your AI how you like to communicate (auto-loaded at session start, max 512 chars)
-userinfo = "Keep explanations plain and concise. Lead with what changes for me and concrete options."
+# Tell your AI how you like to communicate (auto-loaded at session start, max 1024 chars)
+bootstrap_prompt = "Keep explanations plain and concise. Lead with what changes for me and concrete options."
 
 # Turn off a built-in rule if you don't want it
 #[rules.inline_unit_tests]
@@ -101,6 +101,7 @@ For full rules file options (per-repo `[[scopes]]`, folder-level `.dgate/project
 
 ## Further Reading
 
+- [`docs/PROMPTS_AND_RULES.md`](docs/PROMPTS_AND_RULES.md) — Practical guide to `bootstrap_prompt`, Layer 2 rules, timing, and override precedence
 - [`docs/FEATURES.md`](docs/FEATURES.md) — Full feature list and boundaries
 - [`docs/DESIGN.md`](docs/DESIGN.md) — Architecture, rule priority, and technical details
 - [`docs/PAIN_POINTS.md`](docs/PAIN_POINTS.md) & [`docs/SCOPE_REDUCTION.md`](docs/SCOPE_REDUCTION.md) — Why `dgate` is designed this way

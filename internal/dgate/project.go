@@ -19,7 +19,7 @@ type projectPathRule struct {
 
 // projectConfig is the strict security-whitelisted schema for
 // <repo>/.dgate/project.toml. Security-sensitive global settings (api_key,
-// endpoint, model, local_only*, log_*, userinfo, threshold, etc.) are
+// endpoint, model, local_only*, log_*, bootstrap_prompt, threshold, etc.) are
 // deliberately absent from this struct so untrusted repositories cannot alter
 // them.
 type projectConfig struct {
@@ -37,7 +37,7 @@ var forbiddenProjectKeys = map[string]bool{
 	"log_file":             true,
 	"log_enabled":          true,
 	"log_max_bytes":        true,
-	"userinfo":             true,
+	"bootstrap_prompt":     true,
 	"max_tokens":           true,
 	"timeout":              true,
 	"threshold":            true,

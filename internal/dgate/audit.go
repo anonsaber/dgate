@@ -338,7 +338,7 @@ func runLogCommand(args []string, stdout, stderr io.Writer) int {
 	}
 
 	cfg, _, _, cfgErr := loadConfig(expandHomePath(*configFile))
-	if cfgErr != nil && !isUserInfoLimitError(cfgErr) {
+	if cfgErr != nil && !isBootstrapPromptLimitError(cfgErr) {
 		fmt.Fprintf(stderr, "[dgate] config error: %v\n", cfgErr)
 		return 2
 	}

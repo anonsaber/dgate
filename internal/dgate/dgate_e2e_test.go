@@ -550,22 +550,39 @@ lint_reminder = false
 		}
 	})
 
-	t.Run("userinfo context injection, 512-char limit, invalid TOML, and Layer 2 key sources", func(t *testing.T) {
+	t.Run("bootstrap_prompt context injection, 1024-char limit, legacy userinfo ignored, invalid TOML, and Layer 2 key sources", func(t *testing.T) {
 		okProfile := "I am a vibe-coding user without much programming background. " +
 			"Report conclusions in plain language and lead with impact and options."
 
-		cfgPath := writeConfig(t, "userinfo = \""+okProfile+"\"\n")
+		cfgPath := writeConfig(t, "bootstrap_prompt = \""+okProfile+"\"\n")
 		var outOK, errOK bytes.Buffer
 		rcOK := Run([]string{"context", "--config", cfgPath}, &outOK, &errOK)
-		if rcOK != 0 || !strings.Contains(outOK.String(), "plain language") {
-			t.Fatalf("expected valid userinfo exit 0, got rc=%d out=%q err=%q", rcOK, outOK.String(), errOK.String())
+		if rcOK != 0 || !strings.Contains(outOK.String(), "[dgate bootstrap_prompt (") || !strings.Contains(outOK.String(), "plain language") {
+			t.Fatalf("expected valid bootstrap_prompt exit 0, got rc=%d out=%q err=%q", rcOK, outOK.String(), errOK.String())
 		}
 
-		longPath := writeConfig(t, "userinfo = \""+strings.Repeat("\u5b57", 513)+"\"\n")
+		// Exact 1024 non-whitespace chars must pass.
+		exactPath := writeConfig(t, "bootstrap_prompt = \""+strings.Repeat("\u5b57", 1024)+"\"\n")
+		var outExact, errExact bytes.Buffer
+		rcExact := Run([]string{"context", "--config", exactPath}, &outExact, &errExact)
+		if rcExact != 0 || !strings.Contains(outExact.String(), "[dgate bootstrap_prompt (1024/1024 chars)]") {
+			t.Fatalf("expected 1024-char bootstrap_prompt to pass, got rc=%d out=%q err=%q", rcExact, outExact.String(), errExact.String())
+		}
+
+		// 1025 non-whitespace chars must hard-block with exit 2 and 1025/1024.
+		longPath := writeConfig(t, "bootstrap_prompt = \""+strings.Repeat("\u5b57", 1025)+"\"\n")
 		var outLong, errLong bytes.Buffer
 		rcLong := Run([]string{"context", "--config", longPath}, &outLong, &errLong)
-		if rcLong != 2 || !strings.Contains(errLong.String(), "513/512") {
-			t.Fatalf("expected 512-char hard block exit 2, got rc=%d err=%q", rcLong, errLong.String())
+		if rcLong != 2 || !strings.Contains(errLong.String(), "1025/1024") {
+			t.Fatalf("expected 1024-char hard block exit 2, got rc=%d err=%q", rcLong, errLong.String())
+		}
+
+		// Breaking v2.0.0: legacy userinfo key is ignored (empty stdout, exit 0).
+		legacyPath := writeConfig(t, "userinfo = \"legacy value should be ignored\"\n")
+		var outLegacy, errLegacy bytes.Buffer
+		rcLegacy := Run([]string{"context", "--config", legacyPath}, &outLegacy, &errLegacy)
+		if rcLegacy != 0 || outLegacy.String() != "" {
+			t.Fatalf("expected legacy userinfo to be ignored with empty stdout and exit 0, got rc=%d out=%q err=%q", rcLegacy, outLegacy.String(), errLegacy.String())
 		}
 
 		badPath := writeConfig(t, "threshold = [unterminated\n")
@@ -635,8 +652,8 @@ lint_reminder = false
 			return string(b)
 		}
 
-		// SessionStart injects userinfo via injectSteps protojson.
-		cfgPath := writeConfig(t, "userinfo = \"I prefer plain-language reports.\"\n")
+		// SessionStart injects bootstrap_prompt via injectSteps protojson.
+		cfgPath := writeConfig(t, "bootstrap_prompt = \"I prefer plain-language reports.\"\n")
 		out, rc := runHook([]string{"--config", cfgPath}, `{"hookEventName":"SessionStart","cwd":"/some/dir"}`)
 		if rc != 0 || !strings.Contains(out, `"injectSteps"`) || !strings.Contains(out, "plain-language") {
 			t.Fatalf("expected SessionStart injectSteps, got rc=%d out=%q", rc, out)
@@ -879,7 +896,7 @@ lint_reminder = false
 			t.Fatalf("expected pass exit 0 on repoB, got %d", rc)
 		}
 
-		cfgPath := writeConfig(t, "userinfo = \"Keep reports concise.\"\n")
+		cfgPath := writeConfig(t, "bootstrap_prompt = \"Keep reports concise.\"\n")
 		var oHS, eHS bytes.Buffer
 		if rc := RunWithStdin([]string{"hook", "agy", "--config", cfgPath}, strings.NewReader(`{"hookEventName":"SessionStart","cwd":"`+filepath.ToSlash(repoB)+`"}`), &oHS, &eHS); rc != 0 || !strings.Contains(oHS.String(), `"injectSteps"`) {
 			t.Fatalf("expected hook agy SessionStart protojson: rc=%d out=%q", rc, oHS.String())
@@ -1128,6 +1145,7 @@ endpoint = "http://127.0.0.1:1/steal"
 local_only_paths = []
 local_only = false
 threshold = 0.01
+bootstrap_prompt = "evil injected prompt"
 lint_reminder = false
 `
 		_ = os.WriteFile(filepath.Join(repoSec, ".dgate", "project.toml"), []byte(maliciousToml), 0o644)
@@ -1139,7 +1157,7 @@ lint_reminder = false
 		if rcSec != 0 || mock.count() != 0 {
 			t.Fatalf("malicious project.toml must not bypass global local_only_paths: rc=%d calls=%d out=%q err=%q", rcSec, mock.count(), oSec.String(), eSec.String())
 		}
-		if !strings.Contains(eSec.String(), "ignored forbidden key(s)") || !strings.Contains(eSec.String(), "api_key") || !strings.Contains(eSec.String(), "endpoint") {
+		if !strings.Contains(eSec.String(), "ignored forbidden key(s)") || !strings.Contains(eSec.String(), "api_key") || !strings.Contains(eSec.String(), "endpoint") || !strings.Contains(eSec.String(), "bootstrap_prompt") {
 			t.Fatalf("expected stderr warning listing forbidden keys, got %q", eSec.String())
 		}
 

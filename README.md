@@ -2,7 +2,10 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-A quiet background guardrail for AI coding tools (**Claude Code**, **Antigravity**, **Codex CLI**, **Omnigent**, and **Git**).
+Two gates for AI-written code, running quietly in the background of **Claude Code**, **Antigravity**, **Codex CLI**, **Omnigent**, and **Git**:
+
+- **Gate 1 — local, deterministic, offline**: hard rules checked on the diff in milliseconds, no network, no API key. Comment language, inline unit tests, and `@invariant`-locked workarounds either pass or block.
+- **Gate 2 — a Decision 2 semantic judge**: an independent model (`gemini-decision-2`) that reads only the diff and your docs, and catches what rules can't — doc drift, contradictions, undocumented workarounds, over-engineering.
 
 `dgate` lets you stay focused on **what you want built**, instead of constantly babysitting your AI to make sure it didn't forget your rules or break a working workaround.
 

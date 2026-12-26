@@ -2,7 +2,10 @@
 
 [English](README.md) | **简体中文**
 
-给 AI 编程助手（**Claude Code**、**Antigravity**、**Codex CLI**、**Omnigent** 及 **Git**）配的**后台自动把关工具**。
+给 AI 写的代码设两道关，安静跑在 **Claude Code**、**Antigravity**、**Codex CLI**、**Omnigent** 和 **Git** 的后台：
+
+- **第一道关——本地确定性检查，离线运行**：硬规则直接扫 diff，毫秒级出结果，不联网、不要 API Key。注释语言、内嵌单元测试、`@invariant` 锁定的特殊写法，要么过、要么拦。
+- **第二道关——Decision 2 语义裁判**：一个独立模型（`gemini-decision-2`）只看 diff 和仓库文档，专抓规则抓不到的：文档没同步、改动和文档矛盾、特殊妥协没留说明、过度设计。
 
 让你把精力留在**想要什么结果**上，不用每轮对话都像监工一样盯着 AI 有没有忘规矩、或者顺手把特殊写法改坏。
 

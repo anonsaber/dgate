@@ -2,7 +2,7 @@
 
 [English](PROMPTS_AND_RULES.md) | **简体中文**
 
-这份指南用直白的话讲清楚 `dgate`（`v2.1.0`）里所有的提示词与规则机制：有哪些地方能写规则、它们什么时候生效、怎么写才不容易误报、多层配置谁覆盖谁，以及一条规矩到底该放在哪。通过 `install.sh` 全新安装时，如果 `~/.config/dgate/config.toml` 还不存在，会自动写入默认的 `bootstrap_prompt` 与 `unnecessary_over_engineering` Layer 2 规则（绝不覆盖已有配置）。
+这份指南用直白的话讲清楚 `dgate`（`v2.1.1`）里所有的提示词与规则机制：有哪些地方能写规则、它们什么时候生效、怎么写才不容易误报、多层配置谁覆盖谁，以及一条规矩到底该放在哪。通过 `install.sh` 全新安装时，如果 `~/.config/dgate/config.toml` 还不存在，会自动写入默认的 `bootstrap_prompt` 与 `unnecessary_over_engineering` Layer 2 规则（绝不覆盖已有配置）。
 
 ---
 

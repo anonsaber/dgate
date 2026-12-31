@@ -2,7 +2,7 @@
 
 **English** | [简体中文](PROMPTS_AND_RULES.zh-CN.md)
 
-This guide explains every prompt surface in `dgate` (as of `v2.1.0`), when each one runs, how to write low-false-positive Layer 2 rules, how overrides stack across global and repo configs, and how to decide where a rule belongs. Fresh installs via `install.sh` automatically seed a default `bootstrap_prompt` and the `unnecessary_over_engineering` Layer 2 rule when `~/.config/dgate/config.toml` does not exist yet (never overwriting an existing config).
+This guide explains every prompt surface in `dgate` (as of `v2.1.1`), when each one runs, how to write low-false-positive Layer 2 rules, how overrides stack across global and repo configs, and how to decide where a rule belongs. Fresh installs via `install.sh` automatically seed a default `bootstrap_prompt` and the `unnecessary_over_engineering` Layer 2 rule when `~/.config/dgate/config.toml` does not exist yet (never overwriting an existing config).
 
 ---
 

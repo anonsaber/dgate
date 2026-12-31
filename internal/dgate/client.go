@@ -3,13 +3,17 @@ package dgate
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -129,6 +133,69 @@ func newSharedHTTPClient() *http.Client {
 	return &http.Client{}
 }
 
+// darwinSystemCertBundle is the PEM root bundle macOS ships at a stable
+// path. It is only used as a fallback when the sandbox blocks trustd.
+const darwinSystemCertBundle = "/etc/ssl/cert.pem"
+
+// tlsFallbackNotice, when set (verbose mode), receives one line when the
+// darwin sandbox fallback engages.
+var tlsFallbackNotice func(string)
+
+func loadCertPoolFromPEMFile(path string) (*x509.CertPool, error) {
+	pemBytes, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read CA bundle %s: %w", path, err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pemBytes) {
+		return nil, fmt.Errorf("CA bundle %s contains no valid PEM certificates", path)
+	}
+	return pool, nil
+}
+
+func httpClientWithRootCAs(pool *x509.CertPool) *http.Client {
+	transport := &http.Transport{}
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = dt.Clone()
+	}
+	tlsConfig := &tls.Config{}
+	if transport.TLSClientConfig != nil {
+		tlsConfig = transport.TLSClientConfig.Clone()
+	}
+	tlsConfig.RootCAs = pool
+	if tlsConfig.MinVersion < tls.VersionTLS12 {
+		tlsConfig.MinVersion = tls.VersionTLS12
+	}
+	transport.TLSClientConfig = tlsConfig
+	return &http.Client{Transport: transport}
+}
+
+// layer2HTTPClient returns the client for Layer 2 API calls. When
+// SSL_CERT_FILE is set, its PEM bundle becomes the explicit RootCAs
+// (Go on darwin otherwise ignores SSL_CERT_FILE and asks trustd, which
+// sandboxed agents cannot reach). An unreadable or empty bundle is a
+// hard error, never a silent downgrade. When unset, the shared client
+// keeps default system verification.
+func layer2HTTPClient() (*http.Client, error) {
+	certFile := os.Getenv("SSL_CERT_FILE")
+	if certFile == "" {
+		return sharedHTTPClient, nil
+	}
+	pool, err := loadCertPoolFromPEMFile(certFile)
+	if err != nil {
+		return nil, fmt.Errorf("SSL_CERT_FILE: %w", err)
+	}
+	return httpClientWithRootCAs(pool), nil
+}
+
+// isDarwinSandboxTrustError reports whether err is exactly the macOS
+// sandbox trustd block (OSStatus -26276). Genuine TLS failures such as
+// expired certificates, hostname mismatches, or unknown CAs must never
+// match, so they are never retried against a different root store.
+func isDarwinSandboxTrustError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "OSStatus -26276")
+}
+
 func callDecisionsAPI(endpoint, apiKey string, payload decisionRequest, timeout time.Duration) (decisionResponse, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -142,19 +209,47 @@ func callDecisionsAPI(endpoint, apiKey string, payload decisionRequest, timeout 
 		defer cancel()
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	client, err := layer2HTTPClient()
 	if err != nil {
-		return decisionResponse{}, fmt.Errorf("build request: %w", err)
+		return decisionResponse{}, err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("x-goog-api-key", apiKey)
-	ua := os.Getenv("DGATE_USER_AGENT")
-	if ua == "" {
-		ua = "dgate/" + Version
-	}
-	req.Header.Set("User-Agent", ua)
 
-	resp, err := sharedHTTPClient.Do(req)
+	buildRequest := func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+		if err != nil {
+			return nil, fmt.Errorf("build request: %w", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("x-goog-api-key", apiKey)
+		ua := os.Getenv("DGATE_USER_AGENT")
+		if ua == "" {
+			ua = "dgate/" + Version
+		}
+		req.Header.Set("User-Agent", ua)
+		return req, nil
+	}
+
+	req, err := buildRequest()
+	if err != nil {
+		return decisionResponse{}, err
+	}
+	resp, err := client.Do(req)
+	if err != nil && os.Getenv("SSL_CERT_FILE") == "" && runtime.GOOS == "darwin" && isDarwinSandboxTrustError(err) {
+		// The sandbox blocked trustd, so system verification never ran.
+		// Retry once with full verification against the on-disk bundle.
+		pool, poolErr := loadCertPoolFromPEMFile(darwinSystemCertBundle)
+		if poolErr != nil {
+			return decisionResponse{}, fmt.Errorf("network error: %w (sandbox fallback: %v)", err, poolErr)
+		}
+		if tlsFallbackNotice != nil {
+			tlsFallbackNotice("[dgate] system trust store unreachable (sandbox); retrying Layer 2 with roots from " + darwinSystemCertBundle)
+		}
+		req, err = buildRequest()
+		if err != nil {
+			return decisionResponse{}, err
+		}
+		resp, err = httpClientWithRootCAs(pool).Do(req)
+	}
 	if err != nil {
 		return decisionResponse{}, fmt.Errorf("network error: %w", err)
 	}

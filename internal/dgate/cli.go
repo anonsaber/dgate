@@ -834,6 +834,10 @@ func runWithEvent(args []string, eventName string, stdout, stderr io.Writer) int
 		return 0
 	}
 
+	if *verbose {
+		tlsFallbackNotice = func(msg string) { fmt.Fprintln(stderr, msg) }
+		defer func() { tlsFallbackNotice = nil }()
+	}
 	start := time.Now()
 	resp, attempts, err := callDecisionsAPIWithRetry(
 		endpointURL,

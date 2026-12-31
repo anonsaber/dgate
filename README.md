@@ -150,6 +150,7 @@ dgate                                                               # Check curr
 dgate --dry-run                                                     # Preview active rules (0 API calls)
 dgate context                                                       # Preview SessionStart bootstrap_prompt
 dgate log --dismissed --repo .                                      # Audit AI dismissals & verification status
+dgate reconfigure --force --force                                   # Delete config.toml and rewrite defaults (.env untouched)
 dgate --dismiss current --reason "workaround documented" --evidence documented   # Verified dismiss (requires @invariant or doc edit)
 dgate --dismiss current --reason "user asked" --evidence user-requested          # Unverified self-claim
 ```

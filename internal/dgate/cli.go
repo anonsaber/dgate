@@ -78,7 +78,7 @@ func envOrDefault(key, fallback string) string {
 // setting belongs or where the API key goes.
 func printMainHelp(w io.Writer, fs *flag.FlagSet) {
 	fmt.Fprintf(w, "dgate — blocks AI-generated diffs that violate English-only code, hide tests inline, or tamper with @invariant code.\n\n")
-	fmt.Fprintf(w, "Usage:\n  dgate [flags]            check the current repository\n  dgate context            print the configured bootstrap_prompt (used by AI tool hooks)\n  dgate hook agy           Antigravity SessionStart/Stop hook\n  dgate log                inspect the local audit log\n  dgate version            print the version\n\n")
+	fmt.Fprintf(w, "Usage:\n  dgate [flags]            check the current repository\n  dgate context            print the configured bootstrap_prompt (used by AI tool hooks)\n  dgate hook agy           Antigravity SessionStart/Stop hook\n  dgate log                inspect the local audit log\n  dgate reconfigure        create default config.toml (--force --force deletes and rewrites an existing one)\n  dgate version            print the version\n\n")
 
 	fmt.Fprintf(w, "Flags:\n")
 	fs.SetOutput(w)
@@ -273,6 +273,9 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	}
 	if len(args) > 0 && args[0] == "log" {
 		return runLogCommand(args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "reconfigure" {
+		return runReconfigureCommand(args[1:], stdout, stderr)
 	}
 	return runWithEvent(args, "check", stdout, stderr)
 }

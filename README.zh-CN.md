@@ -150,6 +150,7 @@ dgate                                                               # 检查当�
 dgate --dry-run                                                     # 预览生效规则（不调 API）
 dgate context                                                       # 预览 SessionStart 注入的 bootstrap_prompt
 dgate log --dismissed --repo .                                      # 抽查 AI 放行记录及核验状态
+dgate reconfigure --force --force                                   # 删除 config.toml 并重写默认配置（不碰 .env）
 dgate --dismiss current --reason "已补充说明" --evidence documented  # 可核验放行（要求 diff 含 @invariant 或文档修改）
 dgate --dismiss current --reason "用户明确要求" --evidence user-requested  # 记录为未核验自我声明
 ```

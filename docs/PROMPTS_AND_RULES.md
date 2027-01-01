@@ -2,7 +2,7 @@
 
 **English** | [简体中文](PROMPTS_AND_RULES.zh-CN.md)
 
-This guide explains every prompt surface in `dgate` (as of `v2.2.0`), when each one runs, how to write low-false-positive Layer 2 rules, how overrides stack across global and repo configs, and how to decide where a rule belongs. Fresh installs via `install.sh` automatically seed a default `bootstrap_prompt` and the `unnecessary_over_engineering` Layer 2 rule when `~/.config/dgate/config.toml` does not exist yet (never overwriting an existing config).
+This guide explains every prompt surface in `dgate` (as of `v2.3.0`), when each one runs, how to write low-false-positive Layer 2 rules, how overrides stack across global and repo configs, and how to decide where a rule belongs. Fresh installs via `install.sh` automatically seed a default `bootstrap_prompt` and the `unnecessary_over_engineering` Layer 2 rule when `~/.config/dgate/config.toml` does not exist yet (never overwriting an existing config).
 
 ---
 
@@ -68,9 +68,9 @@ Because the judge **cannot see your conversation**, an underspecified rule will 
 [rules.unnecessary_over_engineering]
 mode = "all"
 instructions = "Does the GIT DIFF introduce obvious over-engineering or reinvent the wheel where existing helpers, stdlib/native features, or a popular maintained open-source library should be used?"
-true_description = "Adds single-use abstractions, unused layers/hooks, or substantial hand-rolled code for common functionality better handled by existing helpers, stdlib/native features, or a popular maintained library."
-false_description = "Minimal direct code, necessary validation, error handling, security, dedicated tests, needed modularity, or hand-rolled code required by zero-dependency constraints / @invariant."
-hint = "Simplify unnecessary abstractions and avoid reinventing the wheel—reuse existing helpers, stdlib/native features, or a popular maintained library (never cut validation, error handling, or security)."
+true_description = "Adds single-use abstractions, unused layers/hooks, or hand-rolled common infrastructure (JSON/TOML/YAML parsing or serialization, hashing/HMAC/PBKDF2/Base64 or other cryptography, SemVer parsing, HTTP protocol handling, CLI argument parsing, UUID generation) where existing helpers, stdlib/native features, or a popular maintained library should be used, without an @invariant in the diff documenting a concrete constraint that forbids the library."
+false_description = "Minimal direct code, necessary validation, error handling, security, dedicated tests, needed modularity, use of existing helpers/stdlib/popular maintained libraries, or hand-rolled code whose diff carries an @invariant documenting a concrete constraint (for example supply-chain audit, offline build, or single-file distribution) that forbids using a library."
+hint = "Build with building blocks: replace hand-rolled common infrastructure with existing helpers, stdlib/native features, or a popular maintained library, or document the forbidding constraint with @invariant (never cut validation, error handling, or security)."
 ```
 
 #### Example 2: Prefer Real End-to-End Tests Over Brittle Mocks (optional, commented out in default config)

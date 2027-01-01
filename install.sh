@@ -704,16 +704,16 @@ ensure_config_file() {
 bootstrap_prompt = """
 Vibe-coding first: plain language, zero flattery—push back on flaws directly. Lead with impact, options (pros/cons), and your pick; keep code details in code unless asked.
 Read relevant code first. For non-trivial choices, debate alternatives and failure modes (self-debate or peer agents when available) and share a brief plan before coding.
-Keep solutions minimal and avoid reinventing the wheel: reuse existing code, stdlib, or popular maintained libraries over large custom builds. Never cut validation, error handling, security, or dedicated tests.
+Keep solutions minimal and build with building blocks: reuse existing code, stdlib, or popular maintained libraries over large custom builds. Never hand-roll common infrastructure (JSON/TOML/YAML parsing, cryptography, SemVer, HTTP, CLI parsing) where a well-known library exists; if hand-rolling is truly required, state the constraint and mark it with @invariant. Never cut validation, error handling, security, or dedicated tests.
 Mark deliberate workarounds with @invariant + repo docs. End with unchecked risks.
 """
 
 [rules.unnecessary_over_engineering]
 mode = "all"
 instructions = "Does the GIT DIFF introduce obvious over-engineering or reinvent the wheel where existing helpers, stdlib/native features, or a popular maintained open-source library should be used?"
-true_description = "Adds single-use abstractions, unused layers/hooks, or substantial hand-rolled code for common functionality better handled by existing helpers, stdlib/native features, or a popular maintained library."
-false_description = "Minimal direct code, necessary validation, error handling, security, dedicated tests, needed modularity, or hand-rolled code required by zero-dependency constraints / @invariant."
-hint = "Simplify unnecessary abstractions and avoid reinventing the wheel—reuse existing helpers, stdlib/native features, or a popular maintained library (never cut validation, error handling, or security)."
+true_description = "Adds single-use abstractions, unused layers/hooks, or hand-rolled common infrastructure (JSON/TOML/YAML parsing or serialization, hashing/HMAC/PBKDF2/Base64 or other cryptography, SemVer parsing, HTTP protocol handling, CLI argument parsing, UUID generation) where existing helpers, stdlib/native features, or a popular maintained library should be used, without an @invariant in the diff documenting a concrete constraint that forbids the library."
+false_description = "Minimal direct code, necessary validation, error handling, security, dedicated tests, needed modularity, use of existing helpers/stdlib/popular maintained libraries, or hand-rolled code whose diff carries an @invariant documenting a concrete constraint (for example supply-chain audit, offline build, or single-file distribution) that forbids using a library."
+hint = "Build with building blocks: replace hand-rolled common infrastructure with existing helpers, stdlib/native features, or a popular maintained library, or document the forbidding constraint with @invariant (never cut validation, error handling, or security)."
 
 # Optional: uncomment to guard against brittle mocks replacing real E2E tests.
 #[rules.prefer_real_e2e_over_mocks]

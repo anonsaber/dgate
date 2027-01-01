@@ -2,7 +2,7 @@
 
 [English](PROMPTS_AND_RULES.md) | **简体中文**
 
-这份指南用直白的话讲清楚 `dgate`（`v2.2.0`）里所有的提示词与规则机制：有哪些地方能写规则、它们什么时候生效、怎么写才不容易误报、多层配置谁覆盖谁，以及一条规矩到底该放在哪。通过 `install.sh` 全新安装时，如果 `~/.config/dgate/config.toml` 还不存在，会自动写入默认的 `bootstrap_prompt` 与 `unnecessary_over_engineering` Layer 2 规则（绝不覆盖已有配置）。
+这份指南用直白的话讲清楚 `dgate`（`v2.3.0`）里所有的提示词与规则机制：有哪些地方能写规则、它们什么时候生效、怎么写才不容易误报、多层配置谁覆盖谁，以及一条规矩到底该放在哪。通过 `install.sh` 全新安装时，如果 `~/.config/dgate/config.toml` 还不存在，会自动写入默认的 `bootstrap_prompt` 与 `unnecessary_over_engineering` Layer 2 规则（绝不覆盖已有配置）。
 
 ---
 
@@ -68,9 +68,9 @@
 [rules.unnecessary_over_engineering]
 mode = "all"
 instructions = "Does the GIT DIFF introduce obvious over-engineering or reinvent the wheel where existing helpers, stdlib/native features, or a popular maintained open-source library should be used?"
-true_description = "Adds single-use abstractions, unused layers/hooks, or substantial hand-rolled code for common functionality better handled by existing helpers, stdlib/native features, or a popular maintained library."
-false_description = "Minimal direct code, necessary validation, error handling, security, dedicated tests, needed modularity, or hand-rolled code required by zero-dependency constraints / @invariant."
-hint = "Simplify unnecessary abstractions and avoid reinventing the wheel—reuse existing helpers, stdlib/native features, or a popular maintained library (never cut validation, error handling, or security)."
+true_description = "Adds single-use abstractions, unused layers/hooks, or hand-rolled common infrastructure (JSON/TOML/YAML parsing or serialization, hashing/HMAC/PBKDF2/Base64 or other cryptography, SemVer parsing, HTTP protocol handling, CLI argument parsing, UUID generation) where existing helpers, stdlib/native features, or a popular maintained library should be used, without an @invariant in the diff documenting a concrete constraint that forbids the library."
+false_description = "Minimal direct code, necessary validation, error handling, security, dedicated tests, needed modularity, use of existing helpers/stdlib/popular maintained libraries, or hand-rolled code whose diff carries an @invariant documenting a concrete constraint (for example supply-chain audit, offline build, or single-file distribution) that forbids using a library."
+hint = "Build with building blocks: replace hand-rolled common infrastructure with existing helpers, stdlib/native features, or a popular maintained library, or document the forbidding constraint with @invariant (never cut validation, error handling, or security)."
 ```
 
 #### 示例 2：优先真实端到端测试，避免脆弱 Mock（默认配置中以注释形式提供，按需取消注释）

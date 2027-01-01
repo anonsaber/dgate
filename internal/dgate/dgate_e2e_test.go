@@ -2430,8 +2430,8 @@ func TestExampleConfigLoadsAndActivatesDefaultRules(t *testing.T) {
 	if rc := Run([]string{"context", "--config", exampleCfg}, &outCtx, &errCtx); rc != 0 {
 		t.Fatalf("expected example config context exit 0, got rc=%d out=%q err=%q", rc, outCtx.String(), errCtx.String())
 	}
-	if !strings.Contains(outCtx.String(), "[dgate bootstrap_prompt (546/1024 chars)]") {
-		t.Fatalf("expected 546/1024 bootstrap_prompt header, got %q", outCtx.String())
+	if !strings.Contains(outCtx.String(), "[dgate bootstrap_prompt (740/1024 chars)]") {
+		t.Fatalf("expected 740/1024 bootstrap_prompt header, got %q", outCtx.String())
 	}
 
 	repo := initTempGitRepo(t, false)
@@ -2443,8 +2443,8 @@ func TestExampleConfigLoadsAndActivatesDefaultRules(t *testing.T) {
 	if err := json.Unmarshal(outDry.Bytes(), &rep); err != nil {
 		t.Fatalf("parse dry-run JSON: %v (out=%q)", err, outDry.String())
 	}
-	if rep.BootstrapPromptChars != 546 {
-		t.Fatalf("expected bootstrap_prompt_chars=546, got %d", rep.BootstrapPromptChars)
+	if rep.BootstrapPromptChars != 740 {
+		t.Fatalf("expected bootstrap_prompt_chars=740, got %d", rep.BootstrapPromptChars)
 	}
 	foundOverEng := false
 	for _, q := range rep.Questions {
